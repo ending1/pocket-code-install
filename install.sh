@@ -8,10 +8,83 @@
 # Safe to run again: finished steps are skipped or redone harmlessly.
 #
 # Settings (environment variables, all optional):
-#   POCKET_TOOLS    tools to add without asking, comma list: java21,java17,python  ("none" for none)
+#   POCKET_TOOLS    tools to add without asking, comma list: java8,java6,java17,java21,python
+#                   ("none" for none; java6 = JDK 8 compiling for Java 6, see java_setup)
 #   POCKET_YES=1    answer yes to every question (storage, app install, login)
 #   POCKET_BASE     where the bridge files and APK are downloaded from
 #   CLAUDE_VERSION  Claude Code version (the bridge is tested with the default)
+
+# Script run inside Ubuntu (as root) after the JDK packages are installed.
+# - `jdk` lists the JDKs and switches the default java/javac (mvn and ant follow it).
+# - Java 6: no JDK 6 is built for ARM, so `javac6` compiles with JDK 8 for Java 6
+#   (-source/-target 1.6) against the Java 6 class library (rt.jar etc. taken from
+#   Azul Zulu 6, which only exists for x64; jar files are the same on every CPU).
+# - Writes /root/.claude/pocket-tools.md, merged into CLAUDE.md, so Claude knows the setup.
+java_setup() { cat <<'JAVA_SETUP'
+set -e
+arch=$(dpkg --print-architecture)
+cat >/usr/local/bin/jdk <<'EOF'
+#!/bin/sh
+# jdk           list the installed JDKs
+# jdk 8|17|21   make that JDK the default java/javac (mvn and ant use it too)
+arch=$(dpkg --print-architecture)
+if [ -z "$1" ]; then
+  for d in /usr/lib/jvm/java-*-openjdk-$arch; do  # skip Ubuntu's java-1.8.0-... aliases
+    [ -L "$d" ] || [ ! -x "$d/bin/javac" ] || echo "  $(basename "$d" | cut -d- -f2)   $d"
+  done
+  [ -f /opt/jdk6-api/bootclasspath ] && echo "  6   javac6 (JDK 8로 Java 6용 컴파일)"
+  echo "현재 기본: $(readlink -f "$(command -v javac)" 2>/dev/null)"
+  exit 0
+fi
+d=/usr/lib/jvm/java-$1-openjdk-$arch
+[ -x "$d/bin/javac" ] || { echo "JDK $1 이(가) 설치되어 있지 않습니다. 설치 명령을 다시 실행해 추가하세요."; exit 1; }
+for t in java javac jar javap javadoc; do
+  p=$(update-alternatives --list "$t" 2>/dev/null | grep "^$d/" | head -1)
+  [ -n "$p" ] && update-alternatives --set "$t" "$p" >/dev/null
+done
+echo "기본 JDK: $1 ($d)"
+EOF
+chmod 755 /usr/local/bin/jdk
+
+if [ -n "$WANT_JDK6" ] && [ ! -f /opt/jdk6-api/bootclasspath ]; then
+  url=https://cdn.azul.com/zulu/bin/zulu6.22.0.3-jdk6.0.119-linux_x64.tar.gz
+  sum=dd4765b45d9f1fc319a6e5be0bbc79371582daa8fd77872d51072f16deca2625
+  curl -fsSL --retry 3 -o /tmp/zulu6.tgz "$url"
+  echo "$sum  /tmp/zulu6.tgz" | sha256sum -c -
+  mkdir -p /opt/jdk6-api
+  tar -xzf /tmp/zulu6.tgz -C /opt/jdk6-api --strip-components=3 --wildcards \
+    '*/jre/lib/rt.jar' '*/jre/lib/jce.jar' '*/jre/lib/jsse.jar' '*/jre/lib/charsets.jar'
+  rm -f /tmp/zulu6.tgz
+  echo /opt/jdk6-api/rt.jar:/opt/jdk6-api/jce.jar:/opt/jdk6-api/jsse.jar:/opt/jdk6-api/charsets.jar >/opt/jdk6-api/bootclasspath
+fi
+if [ -f /opt/jdk6-api/bootclasspath ]; then
+  cat >/usr/local/bin/javac6 <<'EOF'
+#!/bin/sh
+# javac for Java 6: JDK 8 compiler, Java 6 class files, checked against the Java 6 API.
+j8=$(ls -d /usr/lib/jvm/java-8-openjdk-* 2>/dev/null | head -1)
+[ -n "$j8" ] || { echo "JDK 8 이 필요합니다"; exit 1; }
+exec "$j8/bin/javac" -source 1.6 -target 1.6 -bootclasspath "$(cat /opt/jdk6-api/bootclasspath)" "$@"
+EOF
+  chmod 755 /usr/local/bin/javac6
+fi
+[ -n "$JDK_DEFAULT" ] && /usr/local/bin/jdk "$JDK_DEFAULT"
+
+jdks=$(for d in /usr/lib/jvm/java-*-openjdk-$arch; do [ -L "$d" ] || [ ! -x "$d/bin/javac" ] || basename "$d" | cut -d- -f2; done | sort -n | paste -sd, -)
+cur=$(readlink -f "$(command -v javac)" 2>/dev/null | sed -n 's|.*/java-\([0-9]*\)-openjdk.*|\1|p')
+mkdir -p /root/.claude
+{
+  echo '<!-- pocket-tools:begin -->'
+  echo '## Java on this phone (written by the installer)'
+  echo "- Installed JDKs: ${jdks:-none}; default now: ${cur:-none}. \`jdk\` lists them, \`jdk 8\` (17, 21) switches java/javac, which mvn and ant follow."
+  command -v mvn >/dev/null && echo '- Maven is installed (`mvn`).'
+  command -v ant >/dev/null && echo '- Ant is installed (`ant`).'
+  if [ -f /opt/jdk6-api/bootclasspath ]; then
+    echo '- Java 6 targets: no JDK 6 runs on this CPU. Compile with JDK 8 for Java 6 instead: `javac6` = JDK 8 javac with `-source 1.6 -target 1.6 -bootclasspath $(cat /opt/jdk6-api/bootclasspath)` (the Java 6 class library). In Ant, set source="1.6" target="1.6" and that bootclasspath on <javac>; in Maven, set source/target 1.6 and pass -bootclasspath through maven-compiler-plugin <compilerArgs>. Use JDK 8 (`jdk 8`) for the build. Check a class with `javap -v X.class | grep major` (50 = Java 6, 52 = Java 8). Tell the user that the final release build should still be done on the real JDK 6 build machine.'
+  fi
+  echo '<!-- pocket-tools:end -->'
+} >/root/.claude/pocket-tools.md
+JAVA_SETUP
+}
 
 # Everything is inside main(), so a download cut short by the network runs nothing.
 main() {
@@ -81,22 +154,30 @@ if [ -z "$TOOLS" ] && have_tty && [ "${POCKET_YES:-}" != 1 ]; then
 
 기본으로 Node.js, git, ripgrep, Claude Code 가 설치됩니다.
 추가로 설치할 개발 도구를 고르세요 (여러 개는 쉼표로, 예: 1,3)
-  1) Java 21 (JDK) + Maven
-  2) Java 17 (JDK) + Maven
-  3) Python 3 (pip, venv)
+  1) Java 8 (JDK) + Maven + Ant
+  2) Java 6 빌드 지원 (Java 8로 Java 6용 컴파일, 1번 포함)
+  3) Java 17 (JDK) + Maven
+  4) Java 21 (JDK) + Maven
+  5) Python 3 (pip, venv)
   0) 추가 없음
 EOF
   printf '번호 [0]: ' >/dev/tty
   read -r pick </dev/tty || pick=
   TOOLS=
   for n in $(echo "${pick:-0}" | tr ', ' '  '); do
-    case "$n" in 1) TOOLS="$TOOLS,java21" ;; 2) TOOLS="$TOOLS,java17" ;; 3) TOOLS="$TOOLS,python" ;; esac
+    case "$n" in 1) TOOLS="$TOOLS,java8" ;; 2) TOOLS="$TOOLS,java6" ;; 3) TOOLS="$TOOLS,java17" ;;
+      4) TOOLS="$TOOLS,java21" ;; 5) TOOLS="$TOOLS,python" ;; esac
   done
 fi
+case ",$TOOLS," in *,java6,*) TOOLS="$TOOLS,java8" ;; esac
 PKGS="nodejs npm git ripgrep curl ca-certificates"
-case ",$TOOLS," in *,java21,*) PKGS="$PKGS openjdk-21-jdk-headless maven" ;; esac
+case ",$TOOLS," in *,java8,*) PKGS="$PKGS openjdk-8-jdk-headless maven ant" ;; esac
 case ",$TOOLS," in *,java17,*) PKGS="$PKGS openjdk-17-jdk-headless maven" ;; esac
+case ",$TOOLS," in *,java21,*) PKGS="$PKGS openjdk-21-jdk-headless maven" ;; esac
 case ",$TOOLS," in *,python,*) PKGS="$PKGS python3 python3-pip python3-venv" ;; esac
+# Default JDK after this run: the oldest one chosen (old products build with it).
+JDK_DEFAULT=
+for v in 21 17 8; do case ",$TOOLS," in *,java$v,*) JDK_DEFAULT=$v ;; esac; done
 echo "  추가 도구: ${TOOLS#,}" | sed 's/: $/: 없음/'
 
 # ---- 2. Termux
@@ -127,6 +208,12 @@ echo "  설치 목록: $PKGS" >>"$LOG"
 run "Node, git$(case ",$TOOLS," in *java*) printf ', Java';; esac)$(case ",$TOOLS," in *python*) printf ', Python';; esac) 설치 (5~15분)" ub env DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PKGS
 if [ "$(ub claude --version 2>/dev/null | cut -d' ' -f1)" = "$CLAUDE_VERSION" ]; then ok "Claude Code $CLAUDE_VERSION 이미 설치됨"
 else run "Claude Code $CLAUDE_VERSION 설치" ub npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_VERSION"; fi
+if [ -n "$JDK_DEFAULT" ] || ub test -d /usr/lib/jvm; then
+  java_setup >"$WORK/java-setup.sh"
+  run "Java 설정 (jdk 전환 명령$(case ",$TOOLS," in *,java6,*) printf ', Java 6 API 약 65MB';; esac))" \
+    proot-distro login ubuntu --bind "$WORK:/mnt/pw" -- env JDK_DEFAULT="$JDK_DEFAULT" \
+      WANT_JDK6="$(case ",$TOOLS," in *,java6,*) echo 1;; esac)" bash /mnt/pw/java-setup.sh
+fi
 
 # ---- 5. bridge
 step 4/6 "Pocket 브리지 설치"
@@ -141,6 +228,11 @@ mkdir -p /root/pocket-bridge/ui /root/.claude /root/pocket-inbox
 cp /mnt/pb/server.js /root/pocket-bridge/
 cp /mnt/pb/ui/* /root/pocket-bridge/ui/
 [ -f /root/.claude/CLAUDE.md ] || cp /mnt/pb/claude-env/CLAUDE.md /root/.claude/CLAUDE.md
+# Replace the generated tools section (written by the Java step) at the end of CLAUDE.md.
+if [ -f /root/.claude/pocket-tools.md ]; then
+  awk "/<!-- pocket-tools:begin -->/{s=1} !s{print} /<!-- pocket-tools:end -->/{s=0}" /root/.claude/CLAUDE.md >/tmp/claude-md
+  cat /tmp/claude-md /root/.claude/pocket-tools.md >/root/.claude/CLAUDE.md
+fi
 ' >>"$LOG" 2>&1 || fail "브리지 파일 복사"
 cp "$WORK/pb/pocket-bridge.sh" "$PREFIX/bin/pocket-bridge"; chmod 755 "$PREFIX/bin/pocket-bridge"
 run "브리지 시작" pocket-bridge restart

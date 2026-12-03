@@ -18,7 +18,12 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/
 ```
 
 설치 중에 묻는 것:
-- 추가 개발 도구: `1` Java 21 + Maven, `2` Java 17 + Maven, `3` Python, `0` 없음 (여러 개는 `1,3`처럼)
+- 추가 개발 도구 (여러 개는 `1,5`처럼 쉼표로)
+  - `1` Java 8 + Maven + Ant
+  - `2` Java 6 빌드 지원 (Java 8 포함, 아래 설명 참고)
+  - `3` Java 17 + Maven, `4` Java 21 + Maven
+  - `5` Python 3
+  - `0` 없음
 - 휴대폰 저장공간 사용 허용 → 권한 창에서 [허용]
 - Pocket Claude 앱 설치 → 설치 화면에서 [설치]
 - Claude 로그인 → 나온 주소를 브라우저로 열어 로그인하고, 받은 코드를 Termux에 붙여넣기
@@ -32,6 +37,8 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/
 - **도구를 나중에 추가하고 싶어요** → 같은 명령을 다시 실행하고 원하는 번호를 고르세요.
 - **브리지를 끄고 켜고 싶어요** → Termux에서 `pocket-bridge stop` / `pocket-bridge start` / `pocket-bridge status`
 - **필요한 공간** → 기본 약 1.5GB, Java를 추가하면 약 0.5GB 더 필요합니다.
+- **JDK 바꾸기** → Ubuntu 안에서 `jdk`(목록), `jdk 8` / `jdk 17` / `jdk 21`(전환). `mvn`, `ant`도 바뀐 JDK로 실행됩니다.
+- **Java 6으로 빌드해야 해요** → 휴대폰(ARM)용 JDK 6은 존재하지 않습니다. 대신 JDK 8 컴파일러로 Java 6용 클래스(버전 50)를 만들고, JDK 6의 클래스 라이브러리(rt.jar)로 검사해 Java 7 이상의 API나 문법을 쓰면 오류가 나게 합니다. `javac6 Foo.java` 처럼 쓰고, Ant/Maven은 Claude에게 "Java 6용으로 빌드해 줘"라고 하면 설정해 줍니다. 최종 배포용 빌드는 기존 JDK 6 빌드 서버에서 하세요.
 - **질문 없이 설치** → `curl -fsSL .../install.sh | POCKET_TOOLS=java21,python POCKET_YES=1 bash`
 
 ## 들어 있는 것
