@@ -269,3 +269,7 @@ body.wide .svc-row:hover { background: var(--panel2); }
 .code-row { display: flex; gap: 8px; padding: 4px 10px 8px 42px; }
 .code-input { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: inherit; font: 13px var(--mono); }
 .login-actions { display: flex; align-items: center; gap: 10px; padding: 8px 10px; flex-wrap: wrap; }
+/* file viewer: media and "open in another app" */
+#viewer-body video { width: 100%; max-height: 100%; display: block; background: #000; }
+#viewer-body audio { width: calc(100% - 20px); display: block; margin: 20px 10px; }
+#viewer-body .open-note { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }

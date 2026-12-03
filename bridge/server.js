@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.8.0';
+const VERSION = '0.9.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -1017,7 +1017,7 @@ execFile(CONFIG.claudeBin, ['--version'], { timeout: 60000 }, (err, out) => { if
 
 const UI_DIR = path.join(__dirname, 'ui');
 const UI_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
-const UI_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+const UI_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
 
 async function serveUi(res, rel) {
   const file = path.resolve(UI_DIR, rel);

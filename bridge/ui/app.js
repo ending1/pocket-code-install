@@ -1153,7 +1153,7 @@ async function openDir(p) {
     $('#file-list').replaceChildren(...r.entries.map((e) => {
       const isDir = e.type === 'dir' || e.type === 'dir-link';
       const full = r.path.replace(/\/$/, '') + '/' + e.name;
-      return h('div', { class: 'entry', onclick: () => (isDir ? openDir(full) : openFile(full)) },
+      return h('div', { class: 'entry', onclick: () => (isDir ? openDir(full) : openFile(full, e.size)) },
         h('span', { class: 'icon' }, isDir ? '📁' : '📄'),
         h('span', { class: 'name' }, e.name + (e.type.endsWith('link') ? ' ↪' : '')),
         h('span', { class: 'meta' }, isDir ? '' : fmtSize(e.size), h('br'), e.mtime ? fmtTime(e.mtime) : ''));
@@ -1162,32 +1162,89 @@ async function openDir(p) {
   } catch (e) { toast('열기 실패: ' + e.message); }
 }
 
-const IMG = /\.(png|jpe?g|gif|webp)$/i;
+const IMG = /\.(png|jpe?g|gif|webp|bmp|avif|ico|svg)$/i; // svg as <img> runs no script
+const VIDEO = /\.(mp4|webm|m4v|mov|3gp)$/i;
+const AUDIO = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac)$/i;
+// Formats the viewer cannot show: go straight to "open in another app".
+const OTHER_APP = /\.(pdf|docx?|xlsx?|pptx?|hwpx?|odt|ods|odp|rtf|zip|7z|rar|tar|gz|tgz|apk|jar|war|ear|class|exe|dll|so|mkv|avi)$/i;
+const MAX_MEDIA_BYTES = 80 * 1024 * 1024; // media and images are loaded whole into memory
+const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
 
-async function openFile(p) {
+// Raw bytes of a file, or null when the bridge says it is bigger than max (the body is dropped unread).
+async function fetchRaw(p, max) {
+  const r = await api('GET', '/api/fs/read?' + q({ path: p, raw: 1 }), undefined, { raw: true });
+  const len = Number(r.headers.get('content-length'));
+  if (len > max) { r.body && r.body.cancel().catch(() => {}); return null; }
+  return r.blob();
+}
+
+// In the app: the phone opens the file with its own viewer app. In a browser: a download.
+async function openExternal(p) {
+  if (NATIVE && NATIVE.openExternal) { toast('여는 중…'); NATIVE.openExternal(p); return; }
+  try {
+    const blob = await fetchRaw(p, MAX_DOWNLOAD_BYTES);
+    if (!blob) { toast('파일이 너무 큽니다 (300MB 초과)'); return; }
+    const url = URL.createObjectURL(blob);
+    const a = h('a', { href: url, download: baseName(p) }); document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) { toast('내려받기 실패: ' + e.message); }
+}
+window.pocketOnOpened = (r) => { if (r && !r.ok) toast('열지 못했습니다: ' + (r.error || '')); };
+
+function otherAppNote(text) {
+  return h('div', { class: 'note open-note' }, h('div', null, text),
+    h('button', { class: 'btn primary', onclick: () => openExternal(state.viewerFile.path) }, NATIVE ? '휴대폰 앱으로 열기' : '내려받기'));
+}
+
+// Replaces the viewer content, first letting go of any media shown before.
+function setViewer(...nodes) {
+  const body = $('#viewer-body');
+  for (const m of body.querySelectorAll('img, video, audio')) { if (m.pause) m.pause(); if (m.src.startsWith('blob:')) URL.revokeObjectURL(m.src); }
+  body.replaceChildren(...nodes);
+}
+
+// Each open (and each close) bumps viewSeq; an answer for an older one is thrown away.
+let viewSeq = 0;
+async function openFile(p, size) {
+  const my = ++viewSeq;
+  const stale = () => my !== viewSeq;
   state.viewerFile = { path: p }; state.editing = false;
   $('#viewer-title').textContent = p;
   $('#btn-edit').classList.add('hidden'); $('#btn-save').classList.add('hidden');
-  const body = $('#viewer-body'); body.replaceChildren(h('div', { class: 'note' }, '불러오는 중…'));
+  $('#btn-open').textContent = NATIVE ? '앱으로 열기' : '내려받기';
+  setViewer(h('div', { class: 'note' }, '불러오는 중…'));
   $('#viewer').classList.remove('hidden');
+  const sizeText = size != null ? ` (${fmtSize(size)})` : '';
   try {
-    if (IMG.test(p)) {
-      const r = await api('GET', '/api/fs/read?' + q({ path: p, raw: 1 }), undefined, { raw: true });
-      const url = URL.createObjectURL(await r.blob());
-      body.replaceChildren(h('img', { src: url, alt: p }));
+    if (OTHER_APP.test(p)) { setViewer(otherAppNote('여기서는 볼 수 없는 형식입니다' + sizeText)); return; }
+    const media = IMG.test(p) ? 'img' : VIDEO.test(p) ? 'video' : AUDIO.test(p) ? 'audio' : null;
+    if (media) {
+      const big = () => setViewer(otherAppNote('파일이 커서 휴대폰 앱으로 여는 것이 좋습니다' + sizeText));
+      if (size > MAX_MEDIA_BYTES) { big(); return; }
+      const blob = await fetchRaw(p, MAX_MEDIA_BYTES); // size may be unknown (search results, reopen)
+      if (stale()) return;
+      if (!blob) { big(); return; }
+      const typed = /\.svg$/i.test(p) ? new Blob([blob], { type: 'image/svg+xml' }) : blob; // the bridge sends svg as a plain download
+      const url = URL.createObjectURL(typed);
+      const el = media === 'img' ? h('img', { src: url, alt: p }) : h(media, { src: url, controls: true, playsinline: true, preload: 'metadata' });
+      el.addEventListener('error', () => { if (!stale()) setViewer(otherAppNote('이 형식은 여기서 재생/표시하지 못했습니다')); });
+      setViewer(el);
       return;
     }
     const f = await api('GET', '/api/fs/read?' + q({ path: p }));
-    if (f.binary) { body.replaceChildren(h('div', { class: 'note' }, `바이너리 파일 (${fmtSize(f.size)})`)); return; }
+    if (stale()) return;
+    if (f.binary) { setViewer(otherAppNote(`바이너리 파일 (${fmtSize(f.size)})`)); return; }
     state.viewerFile = f;
     const pre = h('pre', { class: 'code' });
     const lines = f.content.split('\n');
     if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
     for (const l of lines) pre.append(h('span', { class: 'l' }, l || ' '));
-    body.replaceChildren(pre);
+    setViewer(pre);
     $('#btn-edit').classList.remove('hidden');
   } catch (e) {
-    body.replaceChildren(h('div', { class: 'note' }, e.status === 413 ? '파일이 너무 커서 표시할 수 없습니다 (2MB 초과)' : '읽기 실패: ' + e.message));
+    if (stale()) return;
+    setViewer(e.status === 413 ? otherAppNote('파일이 너무 커서 여기서는 표시할 수 없습니다 (2MB 초과)' + sizeText)
+      : h('div', { class: 'note' }, '읽기 실패: ' + e.message));
   }
 }
 
@@ -1195,7 +1252,7 @@ function startEdit() {
   const f = state.viewerFile; if (!f || f.content == null) return;
   state.editing = true;
   const ta = h('textarea', { spellcheck: 'false' }); ta.value = f.content;
-  $('#viewer-body').replaceChildren(ta);
+  setViewer(ta);
   $('#btn-edit').classList.add('hidden'); $('#btn-save').classList.remove('hidden');
 }
 
@@ -1213,8 +1270,8 @@ function closeViewer() {
   if (state.editing && !confirm('편집한 내용을 버릴까요?')) return false;
   state.editing = false;
   $('#viewer').classList.add('hidden');
-  for (const img of $('#viewer-body').querySelectorAll('img')) URL.revokeObjectURL(img.src);
-  $('#viewer-body').replaceChildren();
+  viewSeq++; // an answer still on the way must not fill the closed viewer
+  setViewer();
   return true;
 }
 
@@ -1377,6 +1434,7 @@ $('#btn-search').onclick = search;
 $('#search-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
 $('#btn-close').onclick = closeViewer;
 $('#btn-edit').onclick = startEdit;
+$('#btn-open').onclick = () => { const p = state.viewerFile?.path; if (p) openExternal(p); };
 $('#btn-save').onclick = saveEdit;
 $('#btn-attach').onclick = () => { const p = state.viewerFile?.path; if (!closeViewer()) return; if (p) insertText(p + ' '); };
 
