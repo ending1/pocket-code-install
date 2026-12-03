@@ -56,3 +56,9 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/
 | `install.sh` | 설치 스크립트 |
 | `bridge/` | 휴대폰 안에서 Claude Code와 앱을 이어 주는 서버(Node.js)와 화면 |
 | `PocketClaude.apk` | 안드로이드 앱 |
+
+## 라이선스
+
+[MIT](LICENSE). 이 저장소의 스크립트, 브리지, 앱은 자유롭게 쓰고 고치고 다시 배포할 수 있습니다.
+
+Claude와 Claude Code는 Anthropic의 상표입니다. 이 프로젝트는 Anthropic과 관계없는 개인 프로젝트이며, Claude Code는 설치할 때 Anthropic이 배포하는 공식 CLI를 그대로 받아 씁니다.
