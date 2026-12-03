@@ -1,10 +1,10 @@
 #!/data/data/com.termux/files/usr/bin/bash
-# Pocket Claude installer for Termux.
+# Pocket Claude Code installer for Termux.
 #
 #   curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/install.sh | bash
 #
 # Installs proot Ubuntu, Node, git, ripgrep, Claude Code, the chosen developer tools and
-# the Pocket Claude bridge, then offers the app APK and the Claude login.
+# the Pocket Claude Code bridge, then offers the app APK and the Claude login.
 # Safe to run again: finished steps are skipped or redone harmlessly.
 #
 # Settings (environment variables, all optional):
@@ -148,7 +148,7 @@ fi
 
 cat <<'EOF'
 
-  ==== Pocket Claude 설치 ====
+  ==== Pocket Claude Code 설치 ====
   Termux + Ubuntu + Claude Code
   10~20분 걸립니다. Wi-Fi 연결과 충전기를 권장합니다.
   화면을 꺼도 설치는 계속됩니다.
@@ -194,7 +194,7 @@ if ! grep -q '^allow-external-apps *= *true' "$HOME/.termux/termux.properties"; 
   echo 'allow-external-apps = true' >>"$HOME/.termux/termux.properties"
 fi
 command -v termux-reload-settings >/dev/null && termux-reload-settings >/dev/null 2>&1 || true
-ok "Pocket Claude 앱이 Termux에 명령을 보낼 수 있게 허용"
+ok "Pocket Claude Code 앱이 Termux에 명령을 보낼 수 있게 허용"
 export DEBIAN_FRONTEND=noninteractive
 # A run cut off in the middle of an upgrade leaves packages half-configured; finish them first.
 run "이전 설치 정리" dpkg --configure -a --force-confnew
@@ -259,8 +259,8 @@ elif ask "휴대폰 저장공간(사진, 다운로드 폴더 등)을 Claude가 �
   run "브리지 다시 시작" pocket-bridge restart
 fi
 has_app() { pm list packages 2>/dev/null | grep -qx 'package:com.pocketclaude.app'; }
-if has_app && ! ask "Pocket Claude 앱이 이미 있습니다. 최신 버전으로 다시 설치할까요?" n; then ok "Pocket Claude 앱 설치되어 있음"
-elif has_app || ask "Pocket Claude 앱(APK)을 내려받아 설치할까요?" y; then
+if has_app && ! ask "Pocket Claude Code 앱이 이미 있습니다. 최신 버전으로 다시 설치할까요?" n; then ok "Pocket Claude Code 앱 설치되어 있음"
+elif has_app || ask "Pocket Claude Code 앱(APK)을 내려받아 설치할까요?" y; then
   if curl -fsSL --retry 3 -o "$HOME/PocketClaude.apk" "$BASE/PocketClaude.apk" >>"$LOG" 2>&1; then
     cat <<'EOF'
   - '출처를 알 수 없는 앱' 창이 뜨면 [설정] → 'Termux 허용'을 켜고 뒤로 오세요.
@@ -285,11 +285,11 @@ step 6/6 "Claude 로그인"
 # The app has its own sign-in screen (bridge 0.8): no need to paste codes into Termux.
 if ub test -s /root/.claude/.credentials.json; then ok "이미 로그인되어 있음"
 else
-  echo "  Pocket Claude 앱을 열면 로그인 화면이 나옵니다. 앱에서 로그인하세요."
+  echo "  Pocket Claude Code 앱을 열면 로그인 화면이 나옵니다. 앱에서 로그인하세요."
   echo "  (Termux에서 하려면:  proot-distro login ubuntu -- claude auth login)"
 fi
 
-printf '\n%s설치 완료!%s Pocket Claude 앱을 열어 사용하세요.\n' "$c_ok" "$c_off"
+printf '\n%s설치 완료!%s Pocket Claude Code 앱을 열어 사용하세요.\n' "$c_ok" "$c_off"
 echo "  - 브리지 관리: pocket-bridge start | stop | status"
 echo "  - 도구 추가/업데이트: 같은 설치 명령을 다시 실행"
 echo "  - 설치 기록: $LOG"
