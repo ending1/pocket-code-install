@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.6.0';
+const VERSION = '0.7.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -321,6 +321,19 @@ class Session {
     }
   }
 
+  // Reconnect, or turn on/off, one MCP server. The CLI keeps on/off per working folder
+  // (~/.claude.json), so later sessions there see it too. Answers the new list, or
+  // servers:null when the action worked but reading the list again did not.
+  async mcpAction(b) {
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'body must be an object');
+    if (!MCP_ACTIONS.has(b.action)) throw new HttpError(400, 'action must be reconnect, enable or disable');
+    if (typeof b.name !== 'string' || !b.name || b.name.length > 200) throw new HttpError(400, 'name required');
+    if (!this.alive()) throw new HttpError(409, 'session is not running');
+    if (b.action === 'reconnect') await this.controlP({ subtype: 'mcp_reconnect', serverName: b.name }, MCP_RECONNECT_TIMEOUT_MS);
+    else await this.controlP({ subtype: 'mcp_toggle', serverName: b.name, enabled: b.action === 'enable' });
+    try { return await mcpStatusOf(this); } catch { return { at: Date.now(), sessionId: this.id, servers: null, stale: false }; }
+  }
+
   push(ev) {
     const e = { seq: ++this.seq, ts: Date.now(), ...ev };
     const frame = `id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`;
@@ -533,6 +546,59 @@ async function readUsage(preferId) {
   const r = await s.controlP({ subtype: 'get_usage', detached: true, skip_behaviors: true });
   USAGE = { at: Date.now(), data: slimUsage(r) };
   return { ...USAGE, stale: false };
+}
+
+// Connected services: the MCP servers a session sees (claude.ai connectors and the
+// user's own). Read from a running CLI; the last answer is kept like USAGE.
+let MCP = null; // { at, sessionId, servers }
+const MCP_ACTIONS = new Set(['reconnect', 'enable', 'disable']);
+const MCP_RECONNECT_TIMEOUT_MS = 60000;
+
+// Only the host: a URL may carry a key in its user part, query or even its path
+// (some MCP services put the secret in the path).
+function urlHost(u) {
+  if (typeof u !== 'string' || !u) return null;
+  try { return new URL(u).host || null; } catch { return null; }
+}
+
+// Error texts can quote the URL or command line: keep hosts, mask anything key-like.
+function redactText(t) {
+  return String(t)
+    .replace(/[a-z][a-z0-9+.-]*:\/\/[^\s'"<>]+/gi, (m) => { const hst = urlHost(m); return hst ? '<' + hst + '>' : '<url>'; })
+    .replace(/\b(bearer|basic|token)\s+[^\s'",]+/gi, '$1 ***')
+    .replace(/\b([\w-]*(?:key|token|secret|password|passwd|pwd|auth)[\w-]*)\s*[=:]\s*[^\s'",&]+/gi, '$1=***')
+    .replace(/[A-Za-z0-9_+/=-]{24,}/g, '***')
+    .slice(0, 300);
+}
+
+// Commands, args, env, headers and full URLs of the user's own servers can hold secrets: never sent.
+function slimMcp(list) {
+  return (Array.isArray(list) ? list : []).filter((s) => s && typeof s.name === 'string').map((s) => {
+    const cfg = s.config || {};
+    return {
+      name: s.name,
+      status: typeof s.status === 'string' ? s.status : 'unknown',
+      source: s.source || s.scope || null,
+      transport: s.transport || cfg.type || 'stdio',
+      host: urlHost(cfg.url),
+      title: (s.serverInfo && typeof s.serverInfo.name === 'string') ? s.serverInfo.name : null,
+      tools: Array.isArray(s.tools) ? s.tools.map((t) => t && t.name).filter((n) => typeof n === 'string') : [],
+      error: s.error ? redactText(s.error) : null,
+    };
+  });
+}
+
+async function mcpStatusOf(s) {
+  const r = await s.controlP({ subtype: 'mcp_status' });
+  MCP = { at: Date.now(), sessionId: s.id, servers: slimMcp(r.mcpServers) };
+  return { ...MCP, stale: false };
+}
+
+async function readMcp(preferId) {
+  const live = [...sessions.values()].filter((s) => s.alive() && s.status !== 'starting');
+  const s = (preferId && live.find((x) => x.id === preferId)) || live[0];
+  if (!s) return MCP ? { ...MCP, stale: true } : { at: null, sessionId: null, servers: [], stale: true };
+  return mcpStatusOf(s);
 }
 
 // ---------------------------------------------------------------- history (past sessions on disk)
@@ -883,6 +949,7 @@ async function handle(req, res) {
     if (parts[3] === 'ticket' && method === 'POST') return sendJson(res, 201, { ticket: issueTicket(s.id), ttlMs: TICKET_TTL_MS });
     if (parts[3] === 'history' && method === 'GET') return sendJson(res, 200, s.history || { found: false, total: 0, items: [] });
     if (parts[3] === 'settings' && parts.length === 4 && method === 'POST') return sendJson(res, 200, await s.applySettings(await readJson(req)));
+    if (parts[3] === 'mcp' && parts.length === 4 && method === 'POST') return sendJson(res, 200, await s.mcpAction(await readJson(req)));
     if (parts[3] === 'messages' && method === 'POST') { s.sendUser((await readJson(req)).text); return sendJson(res, 202, { ok: true, seq: s.seq }); }
     if (parts[3] === 'permissions' && parts[4] && method === 'POST') { s.answer(parts[4], await readJson(req)); return sendJson(res, 200, { ok: true }); }
     if (parts[3] === 'interrupt' && method === 'POST') { s.interrupt(); return sendJson(res, 202, { ok: true }); }
@@ -898,6 +965,7 @@ async function handle(req, res) {
   // --- models and plan usage
   if (method === 'GET' && url.pathname === '/api/models') return sendJson(res, 200, { models: MODELS });
   if (method === 'GET' && url.pathname === '/api/usage') return sendJson(res, 200, await readUsage(url.searchParams.get('session')));
+  if (method === 'GET' && url.pathname === '/api/mcp') return sendJson(res, 200, await readMcp(url.searchParams.get('session')));
 
   // --- read-only transcript of any past session (view without resuming)
   if (method === 'GET' && parts[1] === 'transcript' && parts.length === 3) {

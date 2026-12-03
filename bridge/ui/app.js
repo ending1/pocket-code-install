@@ -399,7 +399,9 @@ function resolvePerm(e) {
 
 function onEvent(e) {
   switch (e.kind) {
-    case 'ready': if (state.status === 'starting') setStatus('idle'); if (!state.models.length) setTimeout(loadModels, 1500); break;
+    case 'ready': if (state.status === 'starting') setStatus('idle'); if (!state.models.length) setTimeout(loadModels, 1500);
+      setTimeout(fetchMcp, 8000); // drawer count; connectors connect a few seconds after start
+      break;
     case 'settings':
       state.cur = { model: e.model, resolvedModel: e.resolvedModel, effort: e.effort, permissionMode: e.permissionMode };
       renderChips(); break;
@@ -465,6 +467,7 @@ async function connect(id) {
   if (state.es) { state.es.close(); state.es = null; }
   clearTimeout(state.reconnectTimer);
   state.sessionId = id; store('pocketSession', id);
+  if (state.mcp && state.mcp.sessionId !== id) resetMcp();
   state.lastSeq = 0; state.reconnectNoted = false; state.title = null;
   state.toolCards.clear(); state.permCards.clear();
   log().replaceChildren(); updateEmpty();
@@ -493,6 +496,7 @@ function startNew(cwd) {
   if (state.es) { state.es.close(); state.es = null; }
   clearTimeout(state.reconnectTimer);
   state.sessionId = null; store('pocketSession', null);
+  resetMcp();
   state.cur = null; state.title = null; state.sessionCwd = null;
   state.toolCards.clear(); state.permCards.clear();
   state.newCwd = cwd || state.newCwd || state.info.defaultCwd;
@@ -754,6 +758,7 @@ function renderSheet() {
   if (sheetKind === 'model') el.replaceChildren(...modelSheet());
   else if (sheetKind === 'mode') el.replaceChildren(...modeSheet());
   else if (sheetKind === 'usage') el.replaceChildren(...usageSheet());
+  else if (sheetKind === 'mcp') el.replaceChildren(...mcpSheet());
 }
 
 let showMoreModels = false;
@@ -865,6 +870,119 @@ function usageSheet() {
       h('div', { class: 'bar ' + pctClass(p) }, bar)));
   }
   out.push(h('div', { class: 'sheet-note' }, (u.stale ? '실행 중인 세션이 없어 마지막으로 받은 값입니다 · ' : '') + fmtAgo(u.at) + ' 기준'));
+  return out;
+}
+
+// ------------------------------------------------------------------ connected services (MCP)
+
+const MCP_STATUS = {
+  connected: { name: '연결됨', cls: 'ok' }, pending: { name: '연결 중', cls: 'warn' },
+  'needs-auth': { name: '인증 필요', cls: 'warn' }, failed: { name: '실패', cls: 'bad' }, disabled: { name: '꺼짐', cls: 'off' },
+};
+const CONNECTORS_URL = 'https://claude.ai/settings/connectors';
+const mcpLabel = (s) => s.name.replace(/^claude\.ai /, '');
+const mcpIsConnector = (s) => s.source === 'claudeai' || s.transport === 'claudeai-proxy';
+
+let mcpBusy = false; let mcpAgain = false; let mcpPendingRetries = 0; let mcpRetryTimer = null;
+const mcpActing = new Set(); // server names with an action on the way
+const mcpOpen = new Set(); // server names whose tool list is shown
+
+// Another session on screen: the old list must not show (nor its count in the drawer).
+function resetMcp() {
+  state.mcp = null; clearTimeout(mcpRetryTimer); mcpPendingRetries = 0;
+  renderMcpMini();
+  if (sheetKind === 'mcp') renderSheet();
+}
+
+async function fetchMcp() {
+  if (!state.info) return;
+  if (mcpBusy) { mcpAgain = true; return; } // asked while a read is on the way: read again after it
+  mcpBusy = true;
+  const sid = state.sessionId;
+  try {
+    const r = await api('GET', '/api/mcp' + (sid ? '?' + q({ session: sid }) : ''));
+    if (sid === state.sessionId) state.mcp = r; else mcpAgain = true; // the session changed meanwhile
+  } catch (e) { if (sheetKind === 'mcp') toast('서비스 목록을 못 받았습니다: ' + e.message); }
+  finally { mcpBusy = false; }
+  if (mcpAgain) { mcpAgain = false; fetchMcp(); return; }
+  renderMcpMini();
+  if (sheetKind === 'mcp') renderSheet();
+  // Connectors come up a few seconds after a session starts: look again while any is pending.
+  clearTimeout(mcpRetryTimer);
+  const pending = state.mcp && !state.mcp.stale && (!state.mcp.servers.length || state.mcp.servers.some((s) => s.status === 'pending'));
+  if (pending && sheetKind === 'mcp' && mcpPendingRetries < 5) { mcpPendingRetries++; mcpRetryTimer = setTimeout(fetchMcp, 3000); }
+}
+
+function renderMcpMini() {
+  const m = state.mcp;
+  const n = m ? m.servers.filter((s) => s.status === 'connected').length : 0;
+  $('#mcp-mini').textContent = m && m.servers.length ? n + '개 연결' : '';
+}
+
+// Toggles and reconnects need the session the list came from, still running, on screen.
+function mcpCanAct() {
+  const m = state.mcp;
+  return Boolean(m && !m.stale && m.sessionId && m.sessionId === state.sessionId && state.status !== 'exited');
+}
+
+async function mcpAction(s, action) {
+  const sid = state.sessionId;
+  if (!mcpCanAct() || mcpActing.has(s.name)) return;
+  mcpActing.add(s.name); renderSheet();
+  try {
+    const r = await api('POST', '/api/sessions/' + sid + '/mcp', { action, name: s.name });
+    if (sid === state.sessionId && r.servers) state.mcp = r;
+    const now = r.servers && r.servers.find((x) => x.name === s.name); // no list: done, but the re-read failed
+    toast(mcpLabel(s) + ': ' + (now ? (MCP_STATUS[now.status] || { name: now.status }).name : '완료'));
+  } catch (e) { toast(mcpLabel(s) + ' 실패: ' + e.message); }
+  finally { mcpActing.delete(s.name); }
+  renderMcpMini();
+  if (sheetKind === 'mcp') renderSheet();
+  mcpPendingRetries = 0; setTimeout(fetchMcp, action === 'disable' ? 500 : 2000);
+}
+
+function mcpRow(s, canAct) {
+  const st = MCP_STATUS[s.status] || { name: s.status, cls: 'off' };
+  const busy = mcpActing.has(s.name);
+  const btn = (label, action) => h('button', { class: 'btn small', disabled: !canAct || busy, onclick: (e) => { e.stopPropagation(); mcpAction(s, action); } }, busy ? '…' : label);
+  let act = null;
+  if (s.status === 'connected') act = btn('끄기', 'disable');
+  else if (s.status === 'disabled') act = btn('켜기', 'enable');
+  else if (s.status === 'failed' || s.status === 'pending') act = btn('다시 연결', 'reconnect');
+  else if (s.status === 'needs-auth' && mcpIsConnector(s)) {
+    act = h('a', { class: 'btn small', href: CONNECTORS_URL, target: '_blank', rel: 'noopener noreferrer' }, 'claude.ai에서 연결');
+  }
+  const sub = [st.name, s.tools.length ? '도구 ' + s.tools.length + '개' : null, mcpIsConnector(s) ? 'claude.ai' : '직접 추가'].filter(Boolean).join(' · ');
+  const open = mcpOpen.has(s.name) && s.tools.length;
+  const row = h('div', { class: 'svc-row', onclick: () => { if (!s.tools.length) return; if (mcpOpen.has(s.name)) mcpOpen.delete(s.name); else mcpOpen.add(s.name); renderSheet(); } },
+    h('span', { class: 'svc-dot ' + st.cls }),
+    h('div', { class: 'grow' }, h('div', { class: 'main' }, mcpLabel(s)), h('div', { class: 'sub' }, sub),
+      s.error ? h('div', { class: 'sub err' }, s.error) : null,
+      s.status === 'needs-auth' && !mcpIsConnector(s) ? h('div', { class: 'sub' }, 'Termux에서 claude를 실행해 /mcp로 인증하세요') : null),
+    act);
+  return open ? [row, h('div', { class: 'svc-tools' }, s.tools.join(', '))] : [row];
+}
+
+function mcpSheet() {
+  const m = state.mcp;
+  const out = [h('div', { class: 'sheet-title' }, '연결된 서비스',
+    h('button', { class: 'btn small', onclick: () => { mcpPendingRetries = 0; fetchMcp(); toast('새로 고치는 중…'); } }, '새로 고침'))];
+  if (!m || !m.servers.length) {
+    out.push(h('div', { class: 'sheet-note' }, m && m.at
+      ? '아직 불러오는 중이거나 연결된 서비스가 없습니다. claude.ai의 커넥터 설정에서 지라, 구글 드라이브 같은 서비스를 연결할 수 있습니다.'
+      : '세션이 실행 중일 때 Claude에게서 받아 옵니다. 세션을 시작한 뒤 다시 열어 보세요.'));
+    out.push(h('div', { class: 'sheet-note' }, h('a', { href: CONNECTORS_URL, target: '_blank', rel: 'noopener noreferrer' }, 'claude.ai 커넥터 설정 열기')));
+    return out;
+  }
+  const canAct = mcpCanAct();
+  const order = { connected: 0, pending: 1, failed: 2, 'needs-auth': 3, disabled: 4 };
+  const list = [...m.servers].sort((a, b) => (order[a.status] ?? 5) - (order[b.status] ?? 5));
+  for (const s of list) out.push(...mcpRow(s, canAct));
+  out.push(h('div', { class: 'sheet-note' },
+    m.stale ? '실행 중인 세션이 없어 마지막으로 받은 목록입니다 · ' + fmtAgo(m.at) + ' 기준'
+      : (canAct ? '끄면 이 작업 폴더의 다음 세션에서도 꺼져 있습니다(PC의 Claude Code와 같은 설정). 항목을 누르면 도구 목록이 보입니다.' : '다른 세션에서 받은 목록입니다. 켜고 끄려면 그 세션을 여세요.')));
+  out.push(h('div', { class: 'sheet-note' }, '새 서비스는 ', h('a', { href: CONNECTORS_URL, target: '_blank', rel: 'noopener noreferrer' }, 'claude.ai 커넥터 설정'),
+    '에서 연결하거나 Termux에서 claude mcp add로 추가합니다. 추가한 뒤에는 새 세션부터 쓸 수 있습니다.'));
   return out;
 }
 
@@ -1065,6 +1183,7 @@ $('#chip-model').onclick = (e) => { if (sheetKind === 'model') closeSheet(); els
 $('#chip-mode').onclick = (e) => (sheetKind === 'mode' ? closeSheet() : openSheet('mode', e.currentTarget));
 $('#btn-usage').onclick = (e) => { if (sheetKind === 'usage') closeSheet(); else { openSheet('usage', e.currentTarget); fetchUsage(); } };
 $('#btn-usage-row').onclick = () => { closeOverlays(); openSheet('usage', $('#btn-usage')); fetchUsage(); };
+$('#btn-mcp').onclick = () => { closeOverlays(); mcpPendingRetries = 0; openSheet('mcp', $('#btn-mcp')); fetchMcp(); };
 $('#sheet-scrim').onclick = closeSheet;
 window.addEventListener('resize', placeSheet);
 

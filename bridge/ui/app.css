@@ -245,3 +245,18 @@ body.wide #sheet { right: auto; width: 340px; max-height: 70vh;
 body.wide #sheet::before { display: none; }
 body.wide #sheet-scrim { background: transparent; }
 body.dragging { cursor: col-resize; user-select: none; }
+
+/* ------------------------------------------------------------------ connected services */
+.svc-row { display: flex; align-items: center; gap: 10px; padding: 10px; border-radius: 10px; }
+.svc-row:active { background: var(--panel2); }
+.svc-row .main { font-size: 15px; overflow-wrap: anywhere; }
+.svc-row .sub { font-size: 12px; color: var(--muted); }
+.svc-row .sub.err { color: var(--err); overflow-wrap: anywhere; }
+.svc-row a.btn, .svc-row .btn { flex: none; text-decoration: none; }
+.svc-row .btn[disabled] { opacity: .45; }
+.svc-dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.svc-dot.ok { background: var(--ok); } .svc-dot.warn { background: var(--warn); }
+.svc-dot.bad { background: var(--err); } .svc-dot.off { background: var(--panel3); border: 1px solid var(--muted); }
+.svc-tools { margin: -4px 10px 8px 29px; font: 12px/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.sheet-note a { color: #8ab4f8; }
+body.wide .svc-row:hover { background: var(--panel2); }
