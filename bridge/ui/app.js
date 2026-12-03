@@ -4,6 +4,11 @@
 'use strict';
 
 const NATIVE = window.PocketNative || null;
+// The tools screen exists only in the app (newer APKs); a browser or an older app hides the button.
+if (NATIVE && NATIVE.openTools) {
+  const b = document.getElementById('btn-tools');
+  if (b) { b.hidden = false; b.onclick = () => NATIVE.openTools(); }
+}
 const $ = (s, el = document) => el.querySelector(s);
 
 const state = {

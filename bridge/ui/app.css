@@ -163,3 +163,5 @@ body.dragging { cursor: col-resize; user-select: none; }
 
 #toast { position: fixed; left: 50%; bottom: 90px; transform: translateX(-50%); background: #000c; color: #fff;
   padding: 8px 14px; border-radius: 10px; z-index: 20; max-width: 90vw; font-size: 13px; }
+#btn-tools { display: block; width: 100%; margin-top: 18px; }
+#btn-tools[hidden] { display: none; }

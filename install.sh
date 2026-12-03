@@ -8,9 +8,9 @@
 # Safe to run again: finished steps are skipped or redone harmlessly.
 #
 # Settings (environment variables, all optional):
-#   POCKET_TOOLS    tools to add without asking, comma list: java8,java6,java17,java21,python
+#   POCKET_TOOLS    tools to add without asking, comma list: java8,java6,java21,python
 #                   ("none" for none; java6 = JDK 8 compiling for Java 6, see java_setup)
-#   POCKET_YES=1    answer yes to every question (storage, app install, login)
+#   POCKET_YES=1    take the default answer for every question (no prompts)
 #   POCKET_BASE     where the bridge files and APK are downloaded from
 #   CLAUDE_VERSION  Claude Code version (the bridge is tested with the default)
 
@@ -26,7 +26,7 @@ arch=$(dpkg --print-architecture)
 cat >/usr/local/bin/jdk <<'EOF'
 #!/bin/sh
 # jdk           list the installed JDKs
-# jdk 8|17|21   make that JDK the default java/javac (mvn and ant use it too)
+# jdk 8|21      make that JDK the default java/javac (mvn and ant use it too)
 arch=$(dpkg --print-architecture)
 if [ -z "$1" ]; then
   for d in /usr/lib/jvm/java-*-openjdk-$arch; do  # skip Ubuntu's java-1.8.0-... aliases
@@ -75,7 +75,7 @@ mkdir -p /root/.claude
 {
   echo '<!-- pocket-tools:begin -->'
   echo '## Java on this phone (written by the installer)'
-  echo "- Installed JDKs: ${jdks:-none}; default now: ${cur:-none}. \`jdk\` lists them, \`jdk 8\` (17, 21) switches java/javac, which mvn and ant follow."
+  echo "- Installed JDKs: ${jdks:-none}; default now: ${cur:-none}. \`jdk\` lists them, \`jdk 8\` or \`jdk 21\` switches java/javac, which mvn and ant follow."
   command -v mvn >/dev/null && echo '- Maven is installed (`mvn`).'
   command -v ant >/dev/null && echo '- Ant is installed (`ant`).'
   if [ -f /opt/jdk6-api/bootclasspath ]; then
@@ -124,7 +124,7 @@ run() {
 have_tty() { [ -r /dev/tty ] && [ -w /dev/tty ] && (exec </dev/tty) 2>/dev/null; }
 ask() {  # ask "question" default(y/n) -> returns 0 for yes
   local q=$1 def=$2 a
-  if [ "${POCKET_YES:-}" = 1 ]; then return 0; fi
+  if [ "${POCKET_YES:-}" = 1 ]; then [ "$def" = y ]; return; fi  # take the default
   if ! have_tty; then [ "$def" = y ]; return; fi
   if [ "$def" = y ]; then printf '%s [Y/n] ' "$q" >/dev/tty; else printf '%s [y/N] ' "$q" >/dev/tty; fi
   read -r a </dev/tty || a=
@@ -132,6 +132,7 @@ ask() {  # ask "question" default(y/n) -> returns 0 for yes
   case "$a" in [Yy]*|[Ee]*|네|예|응) return 0 ;; *) return 1 ;; esac
 }
 ub() { proot-distro login ubuntu -- "$@"; }
+npm_claude_retry() { npm_claude || { echo "npm failed; retrying with a clean cache"; ub npm cache clean --force; npm_claude; }; }
 
 if [ ! -d "$TERMUX/usr" ] || [ "$(id -u)" = 0 ]; then
   echo "이 스크립트는 Android의 Termux 앱 안에서 실행해야 합니다."; exit 1
@@ -156,28 +157,26 @@ if [ -z "$TOOLS" ] && have_tty && [ "${POCKET_YES:-}" != 1 ]; then
 추가로 설치할 개발 도구를 고르세요 (여러 개는 쉼표로, 예: 1,3)
   1) Java 8 (JDK) + Maven + Ant
   2) Java 6 빌드 지원 (Java 8로 Java 6용 컴파일, 1번 포함)
-  3) Java 17 (JDK) + Maven
-  4) Java 21 (JDK) + Maven
-  5) Python 3 (pip, venv)
+  3) Java 21 (JDK) + Maven
+  4) Python 3 (pip, venv)
   0) 추가 없음
 EOF
   printf '번호 [0]: ' >/dev/tty
   read -r pick </dev/tty || pick=
   TOOLS=
   for n in $(echo "${pick:-0}" | tr ', ' '  '); do
-    case "$n" in 1) TOOLS="$TOOLS,java8" ;; 2) TOOLS="$TOOLS,java6" ;; 3) TOOLS="$TOOLS,java17" ;;
-      4) TOOLS="$TOOLS,java21" ;; 5) TOOLS="$TOOLS,python" ;; esac
+    case "$n" in 1) TOOLS="$TOOLS,java8" ;; 2) TOOLS="$TOOLS,java6" ;; 3) TOOLS="$TOOLS,java21" ;;
+      4) TOOLS="$TOOLS,python" ;; esac
   done
 fi
 case ",$TOOLS," in *,java6,*) TOOLS="$TOOLS,java8" ;; esac
 PKGS="nodejs npm git ripgrep curl ca-certificates"
 case ",$TOOLS," in *,java8,*) PKGS="$PKGS openjdk-8-jdk-headless maven ant" ;; esac
-case ",$TOOLS," in *,java17,*) PKGS="$PKGS openjdk-17-jdk-headless maven" ;; esac
 case ",$TOOLS," in *,java21,*) PKGS="$PKGS openjdk-21-jdk-headless maven" ;; esac
 case ",$TOOLS," in *,python,*) PKGS="$PKGS python3 python3-pip python3-venv" ;; esac
 # Default JDK after this run: the oldest one chosen (old products build with it).
 JDK_DEFAULT=
-for v in 21 17 8; do case ",$TOOLS," in *,java$v,*) JDK_DEFAULT=$v ;; esac; done
+for v in 21 8; do case ",$TOOLS," in *,java$v,*) JDK_DEFAULT=$v ;; esac; done
 echo "  추가 도구: ${TOOLS#,}" | sed 's/: $/: 없음/'
 
 # ---- 2. Termux
@@ -207,7 +206,11 @@ run "apt 목록 갱신" ub env DEBIAN_FRONTEND=noninteractive apt-get update -q
 echo "  설치 목록: $PKGS" >>"$LOG"
 run "Node, git$(case ",$TOOLS," in *java*) printf ', Java';; esac)$(case ",$TOOLS," in *python*) printf ', Python';; esac) 설치 (5~15분)" ub env DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PKGS
 if [ "$(ub claude --version 2>/dev/null | cut -d' ' -f1)" = "$CLAUDE_VERSION" ]; then ok "Claude Code $CLAUDE_VERSION 이미 설치됨"
-else run "Claude Code $CLAUDE_VERSION 설치" ub npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_VERSION"; fi
+else
+  # npm's cache rename sometimes fails under proot (ENOENT); one retry with a clean cache fixes it.
+  npm_claude() { ub npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_VERSION"; }
+  run "Claude Code $CLAUDE_VERSION 설치" npm_claude_retry
+fi
 if [ -n "$JDK_DEFAULT" ] || ub test -d /usr/lib/jvm; then
   java_setup >"$WORK/java-setup.sh"
   run "Java 설정 (jdk 전환 명령$(case ",$TOOLS," in *,java6,*) printf ', Java 6 API 약 65MB';; esac))" \
@@ -248,7 +251,9 @@ elif ask "휴대폰 저장공간(사진, 다운로드 폴더 등)을 Claude가 �
   if [ -d "$HOME/storage/shared" ]; then ok "저장공간 권한 허용됨"; else echo "  권한이 허용되지 않았습니다. 나중에 Termux에서 termux-setup-storage 를 실행하면 됩니다."; fi
   run "브리지 다시 시작" pocket-bridge restart
 fi
-if ask "Pocket Claude 앱(APK)을 내려받아 설치할까요? (이미 있으면 n)" y; then
+has_app() { pm list packages 2>/dev/null | grep -qx 'package:com.pocketclaude.app'; }
+if has_app && ! ask "Pocket Claude 앱이 이미 있습니다. 최신 버전으로 다시 설치할까요?" n; then ok "Pocket Claude 앱 설치되어 있음"
+elif has_app || ask "Pocket Claude 앱(APK)을 내려받아 설치할까요?" y; then
   if curl -fsSL --retry 3 -o "$HOME/PocketClaude.apk" "$BASE/PocketClaude.apk" >>"$LOG" 2>&1; then
     cat <<'EOF'
   - '출처를 알 수 없는 앱' 창이 뜨면 [설정] → 'Termux 허용'을 켜고 뒤로 오세요.
