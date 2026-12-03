@@ -27,6 +27,27 @@ if (!prefs.mode) prefs.mode = load('pocketMode') || 'manual';
 if (prefs.mode === 'bypassPermissions') prefs.mode = 'manual';
 function savePrefs() { store('pocketPrefs', JSON.stringify(prefs)); }
 
+// Keep the screen on while Claude works or waits for an approval, so a request is
+// not missed with the screen off. The app sets the window flag; a browser uses the
+// Screen Wake Lock API when it has one.
+const nativeKeepOn = Boolean(NATIVE && NATIVE.keepScreenOn);
+const keepOn = { supported: nativeKeepOn || Boolean(navigator.wakeLock), enabled: load('pocketKeepOn') !== '0', active: false, lock: null };
+function updateKeepOn() {
+  const want = keepOn.enabled && state.status === 'busy';
+  if (want === keepOn.active) return;
+  keepOn.active = want;
+  if (nativeKeepOn) { NATIVE.keepScreenOn(want); return; }
+  if (!navigator.wakeLock) return;
+  if (want) {
+    navigator.wakeLock.request('screen').then((l) => { if (keepOn.active) keepOn.lock = l; else l.release().catch(() => {}); })
+      .catch(() => { keepOn.active = false; });
+  } else if (keepOn.lock) { keepOn.lock.release().catch(() => {}); keepOn.lock = null; }
+}
+function renderKeepOn() {
+  $('#btn-keepon').hidden = !keepOn.supported;
+  $('#keepon-switch').classList.toggle('on', keepOn.enabled);
+}
+
 // ------------------------------------------------------------------ utils
 
 function h(tag, attrs, ...kids) {
@@ -221,6 +242,7 @@ function setStatus(status, ts) {
     for (const card of state.toolCards.values()) if (card.classList.contains('running')) finishTool(card, '결과 없음');
   }
   tick();
+  updateKeepOn();
 }
 
 function fmtElapsed(ms) {
@@ -377,7 +399,7 @@ function resolvePerm(e) {
 
 function onEvent(e) {
   switch (e.kind) {
-    case 'ready': if (state.status === 'starting') setStatus('idle'); break;
+    case 'ready': if (state.status === 'starting') setStatus('idle'); if (!state.models.length) setTimeout(loadModels, 1500); break;
     case 'settings':
       state.cur = { model: e.model, resolvedModel: e.resolvedModel, effort: e.effort, permissionMode: e.permissionMode };
       renderChips(); break;
@@ -1009,7 +1031,17 @@ function askToken(msg) {
 
 // Usage numbers go stale; refresh now and then while the app is on screen.
 setInterval(() => { if (!document.hidden && state.sessionId && state.status !== 'exited') fetchUsage(); }, 120000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && state.info) fetchUsage(); });
+document.addEventListener('visibilitychange', () => {
+  // A browser drops its wake lock when the page is hidden: ask again on return.
+  if (!nativeKeepOn && !document.hidden) { keepOn.active = false; keepOn.lock = null; updateKeepOn(); }
+  if (!document.hidden && state.info) fetchUsage();
+});
+$('#btn-keepon').onclick = () => {
+  keepOn.enabled = !keepOn.enabled;
+  store('pocketKeepOn', keepOn.enabled ? '1' : '0');
+  renderKeepOn(); updateKeepOn();
+  toast(keepOn.enabled ? 'Claude가 작업하는 동안 화면을 켜 둡니다' : '화면 켜두기를 껐습니다');
+};
 
 $('#btn-token').onclick = () => { store('pocketToken', $('#token-input').value.trim()); $('#token-dlg').classList.add('hidden'); start(); };
 $('#btn-send').onclick = send;
@@ -1082,4 +1114,5 @@ $('#btn-save').onclick = saveEdit;
 $('#btn-attach').onclick = () => { const p = state.viewerFile?.path; if (!closeViewer()) return; if (p) insertText(p + ' '); };
 
 renderChips();
+renderKeepOn();
 start();
