@@ -139,13 +139,20 @@ if [ ! -d "$TERMUX/usr" ] || [ "$(id -u)" = 0 ]; then
 fi
 mkdir -p "$WORK"
 echo "==== pocket-claude install $(date)" >>"$LOG"
+# Keep the CPU and network awake so the install goes on with the screen off. The lock is
+# Termux-wide and the bridge keeps it while it runs, so release it at the end only if
+# no bridge is running.
+if command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1; then
+  trap 'pocket-bridge status >/dev/null 2>&1 || termux-wake-unlock >/dev/null 2>&1' EXIT
+fi
 
 cat <<'EOF'
 
   ==== Pocket Claude 설치 ====
   Termux + Ubuntu + Claude Code
   10~20분 걸립니다. Wi-Fi 연결과 충전기를 권장합니다.
-  설치 중에는 Termux 화면을 켜 두세요.
+  화면을 꺼도 설치는 계속됩니다.
+  ('백그라운드에서 항상 실행' 허용 창이 뜨면 [허용]을 누르세요)
 EOF
 
 # ---- 1. developer tools to add
