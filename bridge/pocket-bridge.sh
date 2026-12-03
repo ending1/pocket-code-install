@@ -1,0 +1,45 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# pocket-bridge launcher (runs on the Termux side, starts the bridge inside proot Ubuntu)
+# usage: pocket-bridge start|stop|restart|status|token|log
+PORT=${POCKET_PORT:-8765}
+# Fixed path: callers do not always set HOME (e.g. `run-as`), and the log must not move.
+LOG="${POCKET_LOG:-/data/data/com.termux/files/home/.pocket-bridge.log}"
+
+health() { curl -s -m 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null | grep -q pocket-bridge; }
+ours() { pgrep -f 'pocket-bridge/server.js' >/dev/null 2>&1; }
+
+start() {
+  if health; then
+    if ours; then echo "already running on 127.0.0.1:$PORT"; return 0; fi
+    echo "port $PORT answers but it is not our bridge process: another app may be squatting it. Not starting."; return 1
+  fi
+  command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1
+  # proot-distro already binds shared storage at /sdcard. It becomes usable (and a
+  # bridge root) once Termux has storage permission (termux-setup-storage).
+  nohup proot-distro login ubuntu -- env POCKET_PORT="$PORT" node /root/pocket-bridge/server.js >>"$LOG" 2>&1 &
+  i=0
+  while [ $i -lt 40 ]; do
+    if health; then echo "started on 127.0.0.1:$PORT"; return 0; fi
+    sleep 1; i=$((i + 1))
+  done
+  echo "failed to start; last log lines:"; tail -20 "$LOG"; return 1
+}
+
+stop() {
+  if pkill -f 'pocket-bridge/server.js'; then echo "stopped"; else echo "not running"; fi
+  command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1
+  return 0
+}
+
+case "${1:-start}" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; sleep 2; start ;;
+  status)
+    if health && ours; then echo running
+    elif health; then echo "port $PORT used by another program"; exit 1
+    else echo stopped; exit 1; fi ;;
+  token) proot-distro login ubuntu -- cat /root/.pocket-bridge/token ;;
+  log) tail -50 "$LOG" ;;
+  *) echo "usage: pocket-bridge start|stop|restart|status|token|log"; exit 2 ;;
+esac

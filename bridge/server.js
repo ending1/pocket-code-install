@@ -1,0 +1,826 @@
+#!/usr/bin/env node
+// pocket-bridge: localhost bridge between an Android app and the Claude Code CLI
+// running inside Termux / proot Ubuntu.
+//
+// - Keeps one long-lived `claude -p` process per chat session (bidirectional
+//   stream-json), so only the first message pays the start-up cost.
+// - Streams every CLI event to the app over Server-Sent Events.
+// - Routes permission prompts (control_request can_use_tool) to the app and
+//   writes the app's allow/deny answer back to the CLI.
+// - Exposes a small file API limited to configured root folders.
+//
+// No external dependencies: Node >= 18 built-ins only.
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawn, execFile } = require('child_process');
+const readline = require('readline');
+
+const VERSION = '0.5.0';
+
+const CONFIG = {
+  host: process.env.POCKET_HOST || '127.0.0.1',
+  port: Number(process.env.POCKET_PORT) || 8765,
+  // Home is /root inside proot on the phone; in a WSL dev setup it is the user's home.
+  roots: (process.env.POCKET_ROOTS || os.homedir() + ':/sdcard').split(':').filter(Boolean),
+  defaultCwd: process.env.POCKET_CWD || os.homedir(),
+  claudeBin: process.env.POCKET_CLAUDE || 'claude',
+  permissionMode: process.env.POCKET_PERMISSION_MODE || 'manual',
+  idleMinutes: Number(process.env.POCKET_IDLE_MIN) || 30,
+  stateDir: process.env.POCKET_STATE_DIR || path.join(os.homedir(), '.pocket-bridge'),
+  maxReadBytes: 2 * 1024 * 1024,
+  maxJsonBytes: 4 * 1024 * 1024,
+  maxUploadBytes: 25 * 1024 * 1024,
+  maxEvents: 3000,
+  maxEventBytes: 8 * 1024 * 1024, // replay buffer per session
+  maxClientBacklog: 4 * 1024 * 1024, // drop an SSE client that falls this far behind
+  maxLiveSessions: Number(process.env.POCKET_MAX_SESSIONS) || 4,
+};
+
+const PERMISSION_MODES = new Set(['acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan']);
+
+function log(...a) { console.log(new Date().toISOString(), ...a); }
+
+// ---------------------------------------------------------------- auth token
+
+fs.mkdirSync(CONFIG.stateDir, { recursive: true, mode: 0o700 });
+const TOKEN_FILE = path.join(CONFIG.stateDir, 'token');
+let TOKEN;
+try {
+  TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
+} catch {
+  TOKEN = '';
+}
+if (!/^[0-9a-f]{48}$/.test(TOKEN)) {
+  TOKEN = crypto.randomBytes(24).toString('hex');
+  fs.writeFileSync(TOKEN_FILE, TOKEN + '\n', { mode: 0o600 });
+}
+const TOKEN_BUF = Buffer.from(TOKEN);
+
+// The token travels only in the Authorization header. EventSource cannot set
+// headers, so the SSE route takes a one-time ticket instead (see /ticket):
+// the long-lived token never appears in a URL.
+function authorized(req) {
+  const h = req.headers.authorization || '';
+  if (!h.startsWith('Bearer ')) return false;
+  const b = Buffer.from(h.slice(7).trim());
+  return b.length === TOKEN_BUF.length && crypto.timingSafeEqual(b, TOKEN_BUF);
+}
+
+const TICKET_TTL_MS = 30 * 1000;
+const tickets = new Map(); // ticket -> { sessionId, expires }
+
+function issueTicket(sessionId) {
+  const now = Date.now();
+  for (const [t, v] of tickets) if (v.expires < now) tickets.delete(t);
+  const t = crypto.randomBytes(24).toString('hex');
+  tickets.set(t, { sessionId, expires: now + TICKET_TTL_MS });
+  return t;
+}
+
+function useTicket(t, sessionId) {
+  const v = typeof t === 'string' && tickets.get(t);
+  if (!v) return false;
+  tickets.delete(t); // single use
+  return v.sessionId === sessionId && v.expires >= Date.now();
+}
+
+// Lets a client check that the server on this port knows the token BEFORE the
+// client sends it (another app could have bound the port while we were down).
+function serverProof(nonce) {
+  return crypto.createHmac('sha256', TOKEN).update('pocket-bridge-proof:' + nonce).digest('hex');
+}
+
+// ---------------------------------------------------------------- roots / paths
+
+let ROOTS = []; // real paths of existing roots
+
+async function initRoots() {
+  const out = [];
+  for (const r of CONFIG.roots) {
+    try {
+      const real = await fsp.realpath(r);
+      if ((await fsp.stat(real)).isDirectory()) { await fsp.readdir(real); out.push(real); }
+    } catch { /* missing or unreadable root: skip */ }
+  }
+  ROOTS = [...new Set(out)];
+}
+
+function inRoots(real) {
+  return ROOTS.some((r) => real === r || real.startsWith(r === '/' ? '/' : r + '/'));
+}
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+// Resolve a client path to a real path inside a root. For paths that do not
+// exist yet (writes), the parent directory must exist and be inside a root.
+async function safePath(p, { mustExist = true } = {}) {
+  if (typeof p !== 'string' || !p.trim()) throw new HttpError(400, 'path required');
+  if (p.includes('\0')) throw new HttpError(400, 'bad path');
+  const abs = path.resolve(CONFIG.defaultCwd, p);
+  let real;
+  try {
+    real = await fsp.realpath(abs);
+  } catch (e) {
+    if (e.code !== 'ENOENT' || mustExist) throw new HttpError(404, 'not found: ' + abs);
+    let parent;
+    try { parent = await fsp.realpath(path.dirname(abs)); } catch { throw new HttpError(404, 'parent not found: ' + path.dirname(abs)); }
+    real = path.join(parent, path.basename(abs));
+  }
+  if (!inRoots(real)) throw new HttpError(403, 'outside allowed roots: ' + real);
+  return real;
+}
+
+// ---------------------------------------------------------------- http helpers
+
+function sendJson(res, status, obj) {
+  const body = JSON.stringify(obj);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(body);
+}
+
+function readBody(req, limit) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(new HttpError(413, 'body too large')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function readJson(req) {
+  const buf = await readBody(req, CONFIG.maxJsonBytes);
+  if (!buf.length) return {};
+  try { return JSON.parse(buf.toString('utf8')); } catch { throw new HttpError(400, 'invalid JSON'); }
+}
+
+// ---------------------------------------------------------------- sessions
+
+const sessions = new Map(); // id -> Session
+
+class Session {
+  constructor({ cwd, resume, model, permissionMode, previous }) {
+    this.id = resume || crypto.randomUUID();
+    this.cwd = cwd;
+    this.resumed = Boolean(resume);
+    this.model = model || null;
+    this.permissionMode = permissionMode || CONFIG.permissionMode;
+    this.status = 'starting'; // starting | idle | busy | exited
+    this.createdAt = Date.now();
+    this.lastActivity = Date.now();
+    this.events = [];
+    this.eventBytes = 0;
+    // A resumed session continues the event numbering of the exited one it
+    // replaces and keeps its SSE clients, so their Last-Event-ID stays valid.
+    this.seq = previous ? previous.seq : 0;
+    this.clients = previous ? previous.clients : new Set();
+    this.pending = new Map(); // request_id -> permission request
+    this.ownRequests = new Map(); // request_id -> callback
+    this.reqCounter = 0;
+    this.info = {}; // from system/init
+    this.exitCode = null;
+  }
+
+  start() {
+    const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
+      '--permission-mode', this.permissionMode,
+      '--permission-prompts', 'host', '--permission-prompt-tool', 'stdio'];
+    if (this.resumed) args.push('--resume', this.id); else args.push('--session-id', this.id);
+    if (this.model) args.push('--model', this.model);
+
+    this.proc = spawn(CONFIG.claudeBin, args, {
+      cwd: this.cwd,
+      env: { ...process.env, DISABLE_AUTOUPDATER: '1' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.proc.on('error', (e) => this.push({ kind: 'bridge_error', message: 'spawn failed: ' + e.message }));
+    readline.createInterface({ input: this.proc.stdout }).on('line', (l) => this.onLine(l));
+    this.proc.stderr.on('data', (d) => this.push({ kind: 'stderr', text: d.toString('utf8').slice(0, 4000) }));
+    this.proc.on('exit', (code, signal) => {
+      this.status = 'exited';
+      this.exitCode = code;
+      for (const [rid] of this.pending) this.push({ kind: 'permission_resolved', requestId: rid, behavior: 'dropped' });
+      this.pending.clear();
+      this.push({ kind: 'exited', code, signal });
+      log('session', this.id, 'exited', code, signal);
+    });
+    this.proc.stdin.on('error', () => { /* process gone; exit handler reports it */ });
+
+    this.control({ subtype: 'initialize' }, (resp) => {
+      if (this.status === 'starting') this.status = 'idle';
+      this.push({ kind: 'ready', ok: resp.subtype === 'success' });
+    });
+  }
+
+  alive() { return this.status !== 'exited' && this.proc && !this.proc.stdin.destroyed; }
+
+  write(obj) {
+    if (!this.alive()) throw new HttpError(409, 'session has exited');
+    this.proc.stdin.write(JSON.stringify(obj) + '\n');
+  }
+
+  // For writes made from inside the stdout handler: never throw there, an
+  // uncaught throw in an event handler would kill the whole bridge.
+  tryWrite(obj) {
+    if (!this.alive()) return false;
+    try { this.proc.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
+  }
+
+  control(request, cb) {
+    const rid = 'bridge-' + (++this.reqCounter);
+    if (cb) this.ownRequests.set(rid, cb);
+    this.write({ type: 'control_request', request_id: rid, request });
+    return rid;
+  }
+
+  push(ev) {
+    const e = { seq: ++this.seq, ts: Date.now(), ...ev };
+    const frame = `id: ${e.seq}\ndata: ${JSON.stringify(e)}\n\n`;
+    this.events.push({ seq: e.seq, frame });
+    this.eventBytes += frame.length;
+    while (this.events.length > 1 && (this.events.length > CONFIG.maxEvents || this.eventBytes > CONFIG.maxEventBytes)) {
+      this.eventBytes -= this.events.shift().frame.length;
+    }
+    for (const c of this.clients) {
+      // A stalled client would buffer without limit; drop it, it can reconnect with ?since=.
+      if (c.writableLength > CONFIG.maxClientBacklog) { this.clients.delete(c); c.destroy(); continue; }
+      c.write(frame);
+    }
+  }
+
+  onLine(line) {
+    this.lastActivity = Date.now();
+    let m;
+    try { m = JSON.parse(line); } catch { this.push({ kind: 'raw', text: line.slice(0, 4000) }); return; }
+
+    if (m.type === 'control_request') {
+      const r = m.request || {};
+      if (r.subtype === 'can_use_tool') {
+        const p = {
+          requestId: m.request_id, toolName: r.tool_name, input: r.input,
+          suggestions: r.permission_suggestions, toolUseId: r.tool_use_id, ts: Date.now(),
+        };
+        this.pending.set(m.request_id, p);
+        this.push({ kind: 'permission_request', ...p });
+      } else {
+        // Hooks, MCP-over-control etc. are not supported: answer so the CLI does not hang.
+        this.tryWrite({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'not supported by pocket-bridge: ' + r.subtype } });
+        this.push({ kind: 'bridge_warning', message: 'unsupported control request: ' + r.subtype });
+      }
+      return;
+    }
+
+    if (m.type === 'control_response') {
+      const resp = m.response || {};
+      const cb = this.ownRequests.get(resp.request_id);
+      if (cb) {
+        this.ownRequests.delete(resp.request_id);
+        try { cb(resp); } catch (e) { this.push({ kind: 'bridge_error', message: e.message }); }
+      }
+      return; // initialize response is large and not useful to the app
+    }
+
+    if (m.type === 'control_cancel_request') {
+      if (this.pending.delete(m.request_id)) this.push({ kind: 'permission_resolved', requestId: m.request_id, behavior: 'cancelled' });
+      return;
+    }
+
+    if (m.type === 'system' && m.subtype === 'init') {
+      this.info = { claudeSessionId: m.session_id, model: m.model, cwd: m.cwd, permissionMode: m.permissionMode, tools: m.tools };
+    }
+    if (m.type === 'result') this.status = 'idle';
+    this.push({ kind: 'claude', data: m });
+  }
+
+  sendUser(text) {
+    if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text required');
+    this.write({ type: 'user', message: { role: 'user', content: text } });
+    this.status = 'busy';
+    this.lastActivity = Date.now();
+    this.push({ kind: 'user_sent', text });
+  }
+
+  answer(requestId, { behavior, message, updatedInput }) {
+    const p = this.pending.get(requestId);
+    if (!p) throw new HttpError(404, 'no pending permission request ' + requestId);
+    let response;
+    if (behavior === 'allow') response = { behavior: 'allow', updatedInput: updatedInput || p.input };
+    else if (behavior === 'deny') response = { behavior: 'deny', message: message || 'Denied by user in app' };
+    else throw new HttpError(400, 'behavior must be allow or deny');
+    this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
+    this.pending.delete(requestId);
+    this.lastActivity = Date.now();
+    this.push({ kind: 'permission_resolved', requestId, behavior });
+  }
+
+  // Stop = stop everything: interrupt the turn, then end commands it left running
+  // (the CLI does not kill a running Bash command on interrupt; checked 2026-12-02).
+  interrupt() {
+    this.control({ subtype: 'interrupt' });
+    this.push({ kind: 'interrupt_sent' });
+    setTimeout(() => {
+      const n = killProcs(this);
+      if (n) this.push({ kind: 'procs_killed', count: n, reason: 'interrupt' });
+    }, 2000);
+  }
+
+  close() {
+    if (this.status === 'exited' || !this.proc) return;
+    try { this.proc.stdin.end(); } catch { /* ignore */ }
+    const p = this.proc;
+    setTimeout(() => { if (p.exitCode === null && p.signalCode === null) p.kill('SIGTERM'); }, 3000);
+  }
+
+  summary() {
+    return {
+      id: this.id, cwd: this.cwd, status: this.status, resumed: this.resumed,
+      permissionMode: this.permissionMode, model: this.info.model || this.model,
+      createdAt: this.createdAt, lastActivity: this.lastActivity, lastSeq: this.seq,
+      pendingPermissions: [...this.pending.values()], exitCode: this.exitCode, clients: this.clients.size,
+    };
+  }
+}
+
+// ---------------------------------------------------------------- child processes
+
+// Processes started by a session's claude process (Bash commands, background
+// tasks). Read from /proc so it works inside proot without ps.
+function descendants(rootPid) {
+  const children = new Map(); // ppid -> [pid]
+  const info = new Map();
+  for (const name of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = fs.readFileSync(`/proc/${name}/stat`, 'utf8');
+      const ppid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+      const cmd = fs.readFileSync(`/proc/${name}/cmdline`, 'utf8').split('\0').filter(Boolean).join(' ');
+      const pid = Number(name);
+      info.set(pid, cmd);
+      if (!children.has(ppid)) children.set(ppid, []);
+      children.get(ppid).push(pid);
+    } catch { /* process ended while scanning */ }
+  }
+  const out = [];
+  const walk = (pid) => { for (const c of children.get(pid) || []) { out.push({ pid: c, cmd: info.get(c) || '' }); walk(c); } };
+  walk(rootPid);
+  return out;
+}
+
+// Commands only: hide the shell wrappers Claude uses to launch them.
+function sessionProcs(s) {
+  if (!s.proc || s.status === 'exited') return [];
+  return descendants(s.proc.pid).filter((p) => p.cmd && !/^(\/bin\/)?(ba)?sh -c source .*shell-snapshots/.test(p.cmd));
+}
+
+function killProcs(s) {
+  if (!s.proc || s.status === 'exited') return 0;
+  const pids = descendants(s.proc.pid).map((p) => p.pid);
+  for (const pid of pids) { try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ } }
+  setTimeout(() => { for (const pid of pids) { try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ } } }, 2000);
+  return pids.length;
+}
+
+function getSession(id) {
+  const s = sessions.get(id);
+  if (!s) throw new HttpError(404, 'no such session');
+  return s;
+}
+
+// Close idle sessions that nobody watches; they can be resumed later.
+setInterval(() => {
+  const limit = CONFIG.idleMinutes * 60 * 1000;
+  for (const [id, s] of sessions) {
+    if (s.status === 'exited' && Date.now() - s.lastActivity > limit) { sessions.delete(id); continue; }
+    if (s.status === 'idle' && s.clients.size === 0 && s.pending.size === 0 && Date.now() - s.lastActivity > limit) {
+      log('closing idle session', id);
+      s.close();
+    }
+  }
+}, 60 * 1000).unref();
+
+// ---------------------------------------------------------------- history (past sessions on disk)
+
+async function listHistory(cwd, limit) {
+  const dir = path.join(os.homedir(), '.claude', 'projects', cwd.replace(/[^A-Za-z0-9]/g, '-'));
+  let names;
+  try { names = await fsp.readdir(dir); } catch { return []; }
+  const items = [];
+  for (const n of names) {
+    if (!n.endsWith('.jsonl')) continue;
+    const full = path.join(dir, n);
+    const st = await fsp.stat(full);
+    items.push({ id: n.slice(0, -6), mtime: st.mtimeMs, size: st.size, full });
+  }
+  items.sort((a, b) => b.mtime - a.mtime);
+  const out = items.slice(0, limit);
+  for (const it of out) {
+    it.preview = await firstUserText(it.full);
+    it.live = sessions.has(it.id) && sessions.get(it.id).status !== 'exited';
+    delete it.full;
+  }
+  return out;
+}
+
+async function firstUserText(file) {
+  let fh;
+  try {
+    fh = await fsp.open(file, 'r');
+    const buf = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    for (const line of buf.slice(0, bytesRead).toString('utf8').split('\n')) {
+      try {
+        const m = JSON.parse(line);
+        if (m.type !== 'user' || !m.message) continue;
+        const c = m.message.content;
+        const t = typeof c === 'string' ? c : (Array.isArray(c) ? (c.find((x) => x.type === 'text') || {}).text : '');
+        if (t) return t.slice(0, 200);
+      } catch { /* partial line */ }
+    }
+  } catch { /* unreadable */ } finally { if (fh) await fh.close(); }
+  return '';
+}
+
+// ---------------------------------------------------------------- transcript (earlier turns of a session)
+
+const PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
+const MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024;
+const MAX_RESULT_CHARS = 20000;
+
+async function findTranscript(id) {
+  if (!/^[0-9a-f-]{36}$/.test(id)) return null;
+  let dirs;
+  try { dirs = await fsp.readdir(PROJECTS_DIR); } catch { return null; }
+  for (const d of dirs) {
+    const f = path.join(PROJECTS_DIR, d, id + '.jsonl');
+    try { await fsp.access(f); return f; } catch { /* not here */ }
+  }
+  return null;
+}
+
+function blockText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content.map((b) => (b.type === 'text' ? b.text : b.type === 'image' ? '[이미지]' : '[' + b.type + ']')).join('\n');
+}
+
+const INTERNAL_USER_TEXT = /^\s*<(command-|local-command|system-reminder|bash-|task-notification)/;
+
+// Turns the CLI's JSONL log into the items the UI draws: user text, assistant
+// text, tool calls and their results. Everything else in the log is internal.
+async function readTranscript(id, limit = 600) {
+  const file = await findTranscript(id);
+  if (!file) return { found: false, total: 0, items: [] };
+  const st = await fsp.stat(file);
+  let text;
+  if (st.size > MAX_TRANSCRIPT_BYTES) {
+    const fh = await fsp.open(file, 'r');
+    try {
+      const buf = Buffer.alloc(MAX_TRANSCRIPT_BYTES);
+      await fh.read(buf, 0, buf.length, st.size - buf.length);
+      text = buf.toString('utf8');
+      text = text.slice(text.indexOf('\n') + 1); // drop the cut first line
+    } finally { await fh.close(); }
+  } else {
+    text = await fsp.readFile(file, 'utf8');
+  }
+  const items = [];
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    let m;
+    try { m = JSON.parse(line); } catch { continue; }
+    if ((m.type !== 'user' && m.type !== 'assistant') || m.isSidechain || m.isMeta || m.isApiErrorMessage || !m.message) continue;
+    if (m.message.model === '<synthetic>') continue; // filler the CLI writes itself, e.g. "No response requested."
+    const ts = Date.parse(m.timestamp) || 0;
+    const c = m.message.content;
+    if (m.type === 'user') {
+      if (typeof c === 'string') { if (c.trim() && !INTERNAL_USER_TEXT.test(c)) items.push({ t: 'user', text: c, ts }); continue; }
+      if (!Array.isArray(c)) continue;
+      const userText = [];
+      for (const b of c) {
+        if (b.type === 'tool_result') {
+          let r = blockText(b.content);
+          if (r.length > MAX_RESULT_CHARS) r = r.slice(0, MAX_RESULT_CHARS) + '\n…(생략)';
+          items.push({ t: 'tool_result', toolUseId: b.tool_use_id, isError: Boolean(b.is_error), text: r, ts });
+        } else if (b.type === 'text' && b.text.trim() && !INTERNAL_USER_TEXT.test(b.text)) userText.push(b.text);
+        else if (b.type === 'image') userText.push('[이미지]');
+      }
+      if (userText.length) items.push({ t: 'user', text: userText.join('\n'), ts });
+    } else if (Array.isArray(c)) {
+      for (const b of c) {
+        if (b.type === 'text' && b.text.trim()) items.push({ t: 'text', text: b.text, ts });
+        else if (b.type === 'tool_use') items.push({ t: 'tool_use', id: b.id, name: b.name, input: b.input, ts });
+      }
+    }
+  }
+  return { found: true, total: items.length, items: items.slice(-limit) };
+}
+
+// ---------------------------------------------------------------- file API
+
+async function fsList(p) {
+  const real = await safePath(p);
+  const st = await fsp.stat(real);
+  if (!st.isDirectory()) throw new HttpError(400, 'not a directory');
+  const dirents = await fsp.readdir(real, { withFileTypes: true });
+  const entries = [];
+  for (const d of dirents) {
+    const full = path.join(real, d.name);
+    let type = d.isDirectory() ? 'dir' : d.isFile() ? 'file' : d.isSymbolicLink() ? 'link' : 'other';
+    let size = 0; let mtime = 0;
+    try {
+      const s = await fsp.stat(full); // follows links
+      size = s.size; mtime = s.mtimeMs;
+      if (type === 'link') type = s.isDirectory() ? 'dir-link' : 'file-link';
+    } catch { /* broken link */ }
+    entries.push({ name: d.name, type, size, mtime });
+  }
+  const isDir = (t) => t === 'dir' || t === 'dir-link';
+  entries.sort((a, b) => (isDir(b.type) - isDir(a.type)) || a.name.localeCompare(b.name));
+  return { path: real, parent: inRoots(path.dirname(real)) && real !== path.dirname(real) ? path.dirname(real) : null, entries };
+}
+
+// Only passive types are served with their real type. Anything that could run
+// script (svg, html, ...) goes out as an opaque download.
+const MIME = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
+  '.pdf': 'application/pdf', '.txt': 'text/plain; charset=utf-8',
+};
+
+async function fsRead(res, p, raw) {
+  const real = await safePath(p);
+  const st = await fsp.stat(real);
+  if (!st.isFile()) throw new HttpError(400, 'not a file');
+  if (raw) {
+    const type = MIME[path.extname(real).toLowerCase()];
+    const rs = fs.createReadStream(real);
+    rs.once('open', () => {
+      res.writeHead(200, {
+        'Content-Type': type || 'application/octet-stream',
+        'Content-Length': st.size, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'; img-src 'self'",
+        ...(type ? {} : { 'Content-Disposition': 'attachment' }),
+      });
+      rs.pipe(res);
+    });
+    rs.on('error', (e) => {
+      if (!res.headersSent) sendJson(res, e.code === 'ENOENT' ? 404 : e.code === 'EACCES' ? 403 : 500, { error: e.message });
+      else res.destroy();
+    });
+    res.on('close', () => rs.destroy());
+    return;
+  }
+  if (st.size > CONFIG.maxReadBytes) return sendJson(res, 413, { error: 'file too large for text view', size: st.size });
+  const buf = await fsp.readFile(real);
+  if (buf.subarray(0, 8192).includes(0)) return sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, binary: true });
+  sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, binary: false, content: buf.toString('utf8') });
+}
+
+// Write via temp file + rename. Keeps the old file's mode (e.g. +x) and never
+// leaves the temp file behind. Note: rename replaces the inode, so hardlinks to
+// the old file are not updated.
+async function atomicWrite(real, data) {
+  const tmp = path.join(path.dirname(real), `.${path.basename(real)}.pocket-${crypto.randomBytes(4).toString('hex')}`);
+  let mode = null;
+  try { mode = (await fsp.stat(real)).mode & 0o7777; } catch { /* new file */ }
+  try {
+    await fsp.writeFile(tmp, data, { flag: 'wx' });
+    if (mode !== null) await fsp.chmod(tmp, mode);
+    await fsp.rename(tmp, real);
+  } catch (e) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw e;
+  }
+}
+
+async function fsWrite(body) {
+  if (typeof body.content !== 'string') throw new HttpError(400, 'content (string) required');
+  const real = await safePath(body.path, { mustExist: false });
+  let st = null;
+  try { st = await fsp.stat(real); } catch { /* new file */ }
+  if (st && !st.isFile()) throw new HttpError(400, 'not a file');
+  if (body.expectedMtime != null && st && Math.abs(st.mtimeMs - body.expectedMtime) > 1) {
+    throw new HttpError(409, 'file changed on disk since it was read');
+  }
+  if (!st && body.createOnly === false) throw new HttpError(404, 'file does not exist');
+  await atomicWrite(real, body.content);
+  const after = await fsp.stat(real);
+  return { path: real, size: after.size, mtime: after.mtimeMs };
+}
+
+async function fsUpload(req, p, overwrite) {
+  const real = await safePath(p, { mustExist: false });
+  if (!overwrite) {
+    try { await fsp.access(real); throw new HttpError(409, 'file exists'); } catch (e) { if (e instanceof HttpError) throw e; }
+  }
+  const buf = await readBody(req, CONFIG.maxUploadBytes);
+  await atomicWrite(real, buf);
+  return { path: real, size: buf.length };
+}
+
+async function fsMkdir(p) {
+  const real = await safePath(p, { mustExist: false });
+  await fsp.mkdir(real);
+  return { path: real };
+}
+
+function fsSearch(rootPath, q, mode, limit) {
+  return new Promise((resolve, reject) => {
+    if (typeof q !== 'string' || !q) return reject(new HttpError(400, 'q required'));
+    const args = mode === 'name'
+      ? ['--files', '--hidden', '-g', '!.git', rootPath]
+      : ['-n', '-F', '-i', '--hidden', '-g', '!.git', '--max-columns', '300', '--max-count', '20', '-e', q, '--', rootPath];
+    execFile('rg', args, { maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout) => {
+      if (err && err.code !== 1 && !stdout) return reject(new HttpError(500, 'rg failed: ' + err.message));
+      const lines = stdout.split('\n').filter(Boolean);
+      if (mode === 'name') {
+        const ql = q.toLowerCase();
+        const hits = lines.filter((f) => path.basename(f).toLowerCase().includes(ql));
+        return resolve({ mode, total: hits.length, results: hits.slice(0, limit).map((f) => ({ path: f })) });
+      }
+      const results = [];
+      for (const l of lines) {
+        const m = /^(.*?):(\d+):(.*)$/.exec(l);
+        if (m) results.push({ path: m[1], line: Number(m[2]), text: m[3] });
+        if (results.length >= limit) break;
+      }
+      resolve({ mode, total: lines.length, results });
+    });
+  });
+}
+
+// ---------------------------------------------------------------- claude version (best effort)
+
+let CLAUDE_VERSION = null;
+execFile(CONFIG.claudeBin, ['--version'], { timeout: 60000 }, (err, out) => { if (!err) CLAUDE_VERSION = out.trim(); });
+
+// ---------------------------------------------------------------- web UI (static, no secrets)
+
+const UI_DIR = path.join(__dirname, 'ui');
+const UI_TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png' };
+const UI_CSP = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+
+async function serveUi(res, rel) {
+  const file = path.resolve(UI_DIR, rel);
+  const type = UI_TYPES[path.extname(file).toLowerCase()];
+  if (!file.startsWith(UI_DIR + path.sep) || !type) return sendJson(res, 404, { error: 'not found' });
+  let buf;
+  try { buf = await fsp.readFile(file); } catch { return sendJson(res, 404, { error: 'not found' }); }
+  res.writeHead(200, {
+    'Content-Type': type, 'Content-Length': buf.length, 'Cache-Control': 'no-cache',
+    'Content-Security-Policy': UI_CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+  });
+  res.end(buf);
+}
+
+// ---------------------------------------------------------------- router
+
+async function handle(req, res) {
+  const url = new URL(req.url, 'http://localhost');
+  const parts = url.pathname.split('/').filter(Boolean); // e.g. ['api','sessions',id,'events']
+  const method = req.method;
+
+  if (method === 'GET' && url.pathname === '/api/health') {
+    const out = { ok: true, name: 'pocket-bridge', version: VERSION };
+    const nonce = url.searchParams.get('nonce');
+    if (nonce && /^[A-Za-z0-9_-]{16,128}$/.test(nonce)) out.proof = serverProof(nonce);
+    return sendJson(res, 200, out);
+  }
+  if (method === 'GET' && (url.pathname === '/' || parts[0] === 'ui')) return serveUi(res, url.pathname === '/' ? 'index.html' : parts.slice(1).join('/'));
+  if (parts[0] !== 'api') return sendJson(res, 404, { error: 'not found' });
+  const isEvents = method === 'GET' && parts[1] === 'sessions' && parts[3] === 'events' && parts.length === 4;
+  const ok = isEvents && !req.headers.authorization ? useTicket(url.searchParams.get('ticket'), parts[2]) : authorized(req);
+  if (!ok) return sendJson(res, 401, { error: 'unauthorized' });
+
+  // --- info
+  if (method === 'GET' && url.pathname === '/api/info') {
+    return sendJson(res, 200, {
+      version: VERSION, claude: CLAUDE_VERSION, roots: ROOTS, defaultCwd: CONFIG.defaultCwd,
+      permissionMode: CONFIG.permissionMode, idleMinutes: CONFIG.idleMinutes, node: process.version,
+    });
+  }
+
+  // --- sessions
+  if (parts[1] === 'sessions') {
+    if (parts.length === 2 && method === 'GET') return sendJson(res, 200, { sessions: [...sessions.values()].map((s) => s.summary()) });
+
+    if (parts.length === 2 && method === 'POST') {
+      const b = await readJson(req);
+      const cwd = await safePath(b.cwd || CONFIG.defaultCwd);
+      if (!(await fsp.stat(cwd)).isDirectory()) throw new HttpError(400, 'cwd is not a directory');
+      if (b.permissionMode && !PERMISSION_MODES.has(b.permissionMode)) throw new HttpError(400, 'bad permissionMode');
+      if (b.resume != null && !/^[0-9a-f-]{36}$/.test(b.resume)) throw new HttpError(400, 'resume must be a session id');
+      if (b.model != null && !/^[A-Za-z0-9][A-Za-z0-9._\-[\]]{0,63}$/.test(b.model)) throw new HttpError(400, 'bad model');
+      const existing = b.resume && sessions.get(b.resume);
+      if (existing && existing.status !== 'exited') return sendJson(res, 200, existing.summary());
+      const live = [...sessions.values()].filter((x) => x.status !== 'exited').length;
+      if (live >= CONFIG.maxLiveSessions) throw new HttpError(429, `too many live sessions (max ${CONFIG.maxLiveSessions}); close one first`);
+      const s = new Session({ cwd, resume: b.resume, model: b.model, permissionMode: b.permissionMode, previous: existing || null });
+      // Snapshot the earlier turns before the CLI starts appending new ones, so
+      // history and live events never overlap.
+      if (b.resume) s.history = await readTranscript(b.resume).catch((e) => ({ found: false, total: 0, items: [], error: e.message }));
+      sessions.set(s.id, s);
+      s.start();
+      log('session', s.id, s.resumed ? 'resumed' : 'started', 'in', cwd);
+      return sendJson(res, 201, s.summary());
+    }
+
+    const s = getSession(parts[2]);
+    if (parts.length === 3 && method === 'GET') return sendJson(res, 200, s.summary());
+    if (parts.length === 3 && method === 'DELETE') { s.close(); return sendJson(res, 200, { ok: true }); }
+
+    if (parts[3] === 'events' && method === 'GET') {
+      const since = Number(url.searchParams.get('since') || req.headers['last-event-id'] || 0);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+      res.write('retry: 2000\n\n');
+      for (const e of s.events) if (e.seq > since) res.write(e.frame);
+      s.clients.add(res);
+      const hb = setInterval(() => res.write(': ping\n\n'), 15000);
+      req.on('close', () => { clearInterval(hb); s.clients.delete(res); });
+      return;
+    }
+    if (parts[3] === 'ticket' && method === 'POST') return sendJson(res, 201, { ticket: issueTicket(s.id), ttlMs: TICKET_TTL_MS });
+    if (parts[3] === 'history' && method === 'GET') return sendJson(res, 200, s.history || { found: false, total: 0, items: [] });
+    if (parts[3] === 'messages' && method === 'POST') { s.sendUser((await readJson(req)).text); return sendJson(res, 202, { ok: true, seq: s.seq }); }
+    if (parts[3] === 'permissions' && parts[4] && method === 'POST') { s.answer(parts[4], await readJson(req)); return sendJson(res, 200, { ok: true }); }
+    if (parts[3] === 'interrupt' && method === 'POST') { s.interrupt(); return sendJson(res, 202, { ok: true }); }
+    if (parts[3] === 'procs' && parts.length === 4 && method === 'GET') return sendJson(res, 200, { procs: sessionProcs(s) });
+    if (parts[3] === 'procs' && parts[4] === 'kill' && method === 'POST') {
+      const n = killProcs(s);
+      if (n) s.push({ kind: 'procs_killed', count: n, reason: 'user' });
+      return sendJson(res, 200, { killed: n });
+    }
+    return sendJson(res, 404, { error: 'not found' });
+  }
+
+  // --- read-only transcript of any past session (view without resuming)
+  if (method === 'GET' && parts[1] === 'transcript' && parts.length === 3) {
+    return sendJson(res, 200, await readTranscript(parts[2]));
+  }
+
+  // --- history
+  if (method === 'GET' && url.pathname === '/api/history') {
+    const cwd = await safePath(url.searchParams.get('cwd') || CONFIG.defaultCwd);
+    return sendJson(res, 200, { cwd, sessions: await listHistory(cwd, Math.min(Number(url.searchParams.get('limit')) || 50, 200)) });
+  }
+
+  // --- files
+  if (parts[1] === 'fs') {
+    const p = url.searchParams.get('path');
+    switch (`${method} ${parts[2] || ''}`) {
+      case 'GET roots': return sendJson(res, 200, { roots: ROOTS });
+      case 'GET list': return sendJson(res, 200, await fsList(p || CONFIG.defaultCwd));
+      case 'GET read': return fsRead(res, p, url.searchParams.get('raw') === '1');
+      case 'PUT write': return sendJson(res, 200, await fsWrite(await readJson(req)));
+      case 'POST upload': return sendJson(res, 201, await fsUpload(req, p, url.searchParams.get('overwrite') === '1'));
+      case 'POST mkdir': return sendJson(res, 201, await fsMkdir((await readJson(req)).path));
+      case 'GET search': {
+        const root = await safePath(p || CONFIG.defaultCwd);
+        const mode = url.searchParams.get('mode') === 'name' ? 'name' : 'content';
+        return sendJson(res, 200, await fsSearch(root, url.searchParams.get('q'), mode, Math.min(Number(url.searchParams.get('limit')) || 200, 1000)));
+      }
+      default: return sendJson(res, 404, { error: 'not found' });
+    }
+  }
+
+  return sendJson(res, 404, { error: 'not found' });
+}
+
+// ---------------------------------------------------------------- start
+
+const server = http.createServer((req, res) => {
+  handle(req, res).catch((e) => {
+    const status = e instanceof HttpError ? e.status : (e.code === 'ENOENT' ? 404 : e.code === 'EACCES' ? 403 : e.code === 'EEXIST' ? 409 : 500);
+    if (status === 500) log('error', req.method, req.url.split('?')[0], e.stack || e);
+    if (!res.headersSent) sendJson(res, status, { error: e.message });
+    else res.end();
+  });
+});
+
+function shutdown() {
+  log('shutting down');
+  for (const s of sessions.values()) s.close();
+  server.close();
+  setTimeout(() => process.exit(0), 3500).unref();
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+initRoots().then(() => {
+  if (!ROOTS.length) { log('no usable roots in', CONFIG.roots.join(':')); process.exit(1); }
+  server.listen(CONFIG.port, CONFIG.host, () => {
+    log(`pocket-bridge ${VERSION} listening on http://${CONFIG.host}:${CONFIG.port}`);
+    log('roots:', ROOTS.join(', '), '| token file:', TOKEN_FILE);
+  });
+});

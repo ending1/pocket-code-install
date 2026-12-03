@@ -1,0 +1,192 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Pocket Claude installer for Termux.
+#
+#   curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/install.sh | bash
+#
+# Installs proot Ubuntu, Node, git, ripgrep, Claude Code, the chosen developer tools and
+# the Pocket Claude bridge, then offers the app APK and the Claude login.
+# Safe to run again: finished steps are skipped or redone harmlessly.
+#
+# Settings (environment variables, all optional):
+#   POCKET_TOOLS    tools to add without asking, comma list: java21,java17,python  ("none" for none)
+#   POCKET_YES=1    answer yes to every question (storage, app install, login)
+#   POCKET_BASE     where the bridge files and APK are downloaded from
+#   CLAUDE_VERSION  Claude Code version (the bridge is tested with the default)
+
+# Everything is inside main(), so a download cut short by the network runs nothing.
+main() {
+set -e
+BASE=${POCKET_BASE:-https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main}
+CLAUDE_VERSION=${CLAUDE_VERSION:-2.1.334}
+TERMUX=/data/data/com.termux/files
+export PREFIX=${PREFIX:-$TERMUX/usr}
+export HOME=${HOME:-$TERMUX/home}
+export PATH=$PREFIX/bin:$PATH
+export TMPDIR=${TMPDIR:-$PREFIX/tmp}
+export LANG=${LANG:-en_US.UTF-8}
+LOG=$HOME/pocket-install.log
+WORK=$TMPDIR/pocket-install
+
+c_step=$'\e[1;36m'; c_ok=$'\e[1;32m'; c_err=$'\e[1;31m'; c_off=$'\e[0m'
+step() { printf '\n%s[%s] %s%s\n' "$c_step" "$1" "$2" "$c_off"; echo "=== [$1] $2 $(date +%T)" >>"$LOG"; }
+ok() { printf '%s  ✓ %s%s\n' "$c_ok" "$1" "$c_off"; }
+fail() {
+  printf '\n%s설치가 중간에 멈췄습니다: %s%s\n' "$c_err" "$1" "$c_off"
+  echo "--- 로그 끝부분 ($LOG) ---"; tail -15 "$LOG" 2>/dev/null
+  echo; echo "인터넷 연결을 확인한 뒤 같은 명령을 다시 실행하면 이어서 설치됩니다."
+  exit 1
+}
+# Pause without external programs: during `pkg upgrade` the libraries of tools such as
+# `sleep` are replaced mid-way, and running them then fails ("CANNOT LINK EXECUTABLE").
+pause() { read -rt "$1" <> <(:) || :; }
+# run "description" command...  (output goes to the log; shows a dot every few seconds)
+run() {
+  local what=$1; shift
+  printf '  %s ' "$what"
+  "$@" >>"$LOG" 2>&1 &
+  local pid=$! n=0
+  while kill -0 $pid 2>/dev/null; do pause 1; n=$((n + 1)); if [ $((n % 5)) -eq 0 ]; then printf '.'; fi; done
+  if wait $pid; then printf ' %s완료%s\n' "$c_ok" "$c_off"; else printf '\n'; fail "$what"; fi
+}
+have_tty() { [ -r /dev/tty ] && [ -w /dev/tty ] && (exec </dev/tty) 2>/dev/null; }
+ask() {  # ask "question" default(y/n) -> returns 0 for yes
+  local q=$1 def=$2 a
+  if [ "${POCKET_YES:-}" = 1 ]; then return 0; fi
+  if ! have_tty; then [ "$def" = y ]; return; fi
+  if [ "$def" = y ]; then printf '%s [Y/n] ' "$q" >/dev/tty; else printf '%s [y/N] ' "$q" >/dev/tty; fi
+  read -r a </dev/tty || a=
+  a=${a:-$def}
+  case "$a" in [Yy]*|[Ee]*|네|예|응) return 0 ;; *) return 1 ;; esac
+}
+ub() { proot-distro login ubuntu -- "$@"; }
+
+if [ ! -d "$TERMUX/usr" ] || [ "$(id -u)" = 0 ]; then
+  echo "이 스크립트는 Android의 Termux 앱 안에서 실행해야 합니다."; exit 1
+fi
+mkdir -p "$WORK"
+echo "==== pocket-claude install $(date)" >>"$LOG"
+
+cat <<'EOF'
+
+  ==== Pocket Claude 설치 ====
+  Termux + Ubuntu + Claude Code
+  10~20분 걸립니다. Wi-Fi 연결과 충전기를 권장합니다.
+  설치 중에는 Termux 화면을 켜 두세요.
+EOF
+
+# ---- 1. developer tools to add
+TOOLS=${POCKET_TOOLS:-}
+if [ -z "$TOOLS" ] && have_tty && [ "${POCKET_YES:-}" != 1 ]; then
+  cat >/dev/tty <<'EOF'
+
+기본으로 Node.js, git, ripgrep, Claude Code 가 설치됩니다.
+추가로 설치할 개발 도구를 고르세요 (여러 개는 쉼표로, 예: 1,3)
+  1) Java 21 (JDK) + Maven
+  2) Java 17 (JDK) + Maven
+  3) Python 3 (pip, venv)
+  0) 추가 없음
+EOF
+  printf '번호 [0]: ' >/dev/tty
+  read -r pick </dev/tty || pick=
+  TOOLS=
+  for n in $(echo "${pick:-0}" | tr ', ' '  '); do
+    case "$n" in 1) TOOLS="$TOOLS,java21" ;; 2) TOOLS="$TOOLS,java17" ;; 3) TOOLS="$TOOLS,python" ;; esac
+  done
+fi
+PKGS="nodejs npm git ripgrep curl ca-certificates"
+case ",$TOOLS," in *,java21,*) PKGS="$PKGS openjdk-21-jdk-headless maven" ;; esac
+case ",$TOOLS," in *,java17,*) PKGS="$PKGS openjdk-17-jdk-headless maven" ;; esac
+case ",$TOOLS," in *,python,*) PKGS="$PKGS python3 python3-pip python3-venv" ;; esac
+echo "  추가 도구: ${TOOLS#,}" | sed 's/: $/: 없음/'
+
+# ---- 2. Termux
+step 1/6 "Termux 설정과 패키지"
+mkdir -p "$HOME/.termux"; touch "$HOME/.termux/termux.properties"
+if ! grep -q '^allow-external-apps *= *true' "$HOME/.termux/termux.properties"; then
+  sed -i '/^allow-external-apps/d' "$HOME/.termux/termux.properties"
+  echo 'allow-external-apps = true' >>"$HOME/.termux/termux.properties"
+fi
+command -v termux-reload-settings >/dev/null && termux-reload-settings >/dev/null 2>&1 || true
+ok "Pocket Claude 앱이 Termux에 명령을 보낼 수 있게 허용"
+export DEBIAN_FRONTEND=noninteractive
+# A run cut off in the middle of an upgrade leaves packages half-configured; finish them first.
+run "이전 설치 정리" dpkg --configure -a --force-confnew
+run "패키지 목록 갱신" pkg update -y -o Dpkg::Options::=--force-confnew
+run "Termux 업데이트" bash -c 'yes | pkg upgrade -y -o Dpkg::Options::=--force-confnew'
+run "proot-distro 설치" pkg install -y proot-distro curl
+
+# ---- 3. Ubuntu
+step 2/6 "Ubuntu 설치"
+if ub true >/dev/null 2>&1; then ok "이미 설치되어 있음"
+else run "Ubuntu 내려받기 (약 100MB)" proot-distro install ubuntu; fi
+
+# ---- 4. tools inside Ubuntu
+step 3/6 "개발 도구 설치 (Ubuntu 안)"
+run "apt 목록 갱신" ub env DEBIAN_FRONTEND=noninteractive apt-get update -q
+echo "  설치 목록: $PKGS" >>"$LOG"
+run "Node, git$(case ",$TOOLS," in *java*) printf ', Java';; esac)$(case ",$TOOLS," in *python*) printf ', Python';; esac) 설치 (5~15분)" ub env DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PKGS
+if [ "$(ub claude --version 2>/dev/null | cut -d' ' -f1)" = "$CLAUDE_VERSION" ]; then ok "Claude Code $CLAUDE_VERSION 이미 설치됨"
+else run "Claude Code $CLAUDE_VERSION 설치" ub npm install -g --no-fund --no-audit "@anthropic-ai/claude-code@$CLAUDE_VERSION"; fi
+
+# ---- 5. bridge
+step 4/6 "Pocket 브리지 설치"
+rm -rf "$WORK/pb"; mkdir -p "$WORK/pb/ui" "$WORK/pb/claude-env"
+for f in server.js pocket-bridge.sh ui/index.html ui/app.css ui/app.js claude-env/CLAUDE.md; do
+  curl -fsSL --retry 3 -o "$WORK/pb/$f" "$BASE/bridge/$f" >>"$LOG" 2>&1 || fail "브리지 파일 내려받기 ($f)"
+done
+ok "브리지 파일 내려받음"
+proot-distro login ubuntu --bind "$WORK/pb:/mnt/pb" -- bash -c '
+set -e
+mkdir -p /root/pocket-bridge/ui /root/.claude /root/pocket-inbox
+cp /mnt/pb/server.js /root/pocket-bridge/
+cp /mnt/pb/ui/* /root/pocket-bridge/ui/
+[ -f /root/.claude/CLAUDE.md ] || cp /mnt/pb/claude-env/CLAUDE.md /root/.claude/CLAUDE.md
+' >>"$LOG" 2>&1 || fail "브리지 파일 복사"
+cp "$WORK/pb/pocket-bridge.sh" "$PREFIX/bin/pocket-bridge"; chmod 755 "$PREFIX/bin/pocket-bridge"
+run "브리지 시작" pocket-bridge restart
+
+# ---- 6. phone storage, app, login (questions)
+step 5/6 "휴대폰 연결"
+if [ -d "$HOME/storage" ]; then ok "저장공간 권한 있음"
+elif ask "휴대폰 저장공간(사진, 다운로드 폴더 등)을 Claude가 읽고 쓰게 할까요?" y; then
+  echo "  잠시 후 뜨는 권한 창에서 [허용]을 눌러 주세요."
+  termux-setup-storage >>"$LOG" 2>&1 || true
+  # The bridge adds /sdcard as a root only if it can see it at start, so wait for the answer.
+  n=0; while [ ! -d "$HOME/storage/shared" ] && [ $n -lt 60 ]; do pause 1; n=$((n + 1)); done
+  if [ -d "$HOME/storage/shared" ]; then ok "저장공간 권한 허용됨"; else echo "  권한이 허용되지 않았습니다. 나중에 Termux에서 termux-setup-storage 를 실행하면 됩니다."; fi
+  run "브리지 다시 시작" pocket-bridge restart
+fi
+if ask "Pocket Claude 앱(APK)을 내려받아 설치할까요? (이미 있으면 n)" y; then
+  if curl -fsSL --retry 3 -o "$HOME/PocketClaude.apk" "$BASE/PocketClaude.apk" >>"$LOG" 2>&1; then
+    cat <<'EOF'
+  - '출처를 알 수 없는 앱' 창이 뜨면 [설정] → 'Termux 허용'을 켜고 뒤로 오세요.
+  - 설치 화면에서 [설치](이미 있으면 [업데이트])를 누르세요.
+  - '다음으로 열기' 창이 뜨면 [패키지 설치 프로그램]을 고르세요.
+EOF
+    # Open the system installer directly: termux-open shows an 'Open with' chooser that lists
+    # Termux itself, which is easy to pick by mistake. Fall back to termux-open.
+    installer=$(pm list packages 2>/dev/null | grep -o 'com\.[a-z.]*\.packageinstaller$' | head -1)
+    for try in 1 2 3; do
+      if [ -z "$installer" ] || ! am start -a android.intent.action.VIEW -t application/vnd.android.package-archive \
+          -d "content://com.termux.files$HOME/PocketClaude.apk" -p "$installer" --grant-read-uri-permission >>"$LOG" 2>&1; then
+        termux-open "$HOME/PocketClaude.apk" >>"$LOG" 2>&1 || true
+      fi
+      # The installer screen is often closed after the 'unknown apps' setting is changed.
+      ask "  앱 설치를 마쳤나요? (n 이면 설치 화면을 다시 엽니다)" y && break
+    done
+  else echo "  APK 내려받기 실패. 브라우저로 $BASE/PocketClaude.apk 를 받아 설치하세요."; fi
+fi
+
+step 6/6 "Claude 로그인"
+if ub test -s /root/.claude/.credentials.json; then ok "이미 로그인되어 있음"
+elif have_tty && ask "지금 Claude에 로그인할까요?" y; then
+  echo "  나오는 주소를 길게 눌러 브라우저로 열고, 로그인 후 받은 코드를 여기에 붙여넣으세요."
+  ub claude auth login </dev/tty || echo "  로그인을 마치지 못했습니다. 나중에 아래 명령으로 다시 하세요."
+else echo "  나중에 Termux에서:  proot-distro login ubuntu -- claude auth login"; fi
+
+printf '\n%s설치 완료!%s Pocket Claude 앱을 열어 사용하세요.\n' "$c_ok" "$c_off"
+echo "  - 브리지 관리: pocket-bridge start | stop | status"
+echo "  - 도구 추가/업데이트: 같은 설치 명령을 다시 실행"
+echo "  - 설치 기록: $LOG"
+}
+main "$@"
