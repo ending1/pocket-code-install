@@ -34,10 +34,10 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/
   - `0` 없음
 - 휴대폰 저장공간 사용 허용 → 권한 창에서 [허용]
 - Pocket Claude 앱 설치 → 설치 화면에서 [설치]
-- Claude 로그인 → 나온 주소를 브라우저로 열어 로그인하고, 받은 코드를 Termux에 붙여넣기
 
 **3. Pocket Claude 앱 열기**
 처음 열 때 "Termux 명령 실행" 권한을 묻습니다. [허용]을 누르세요.
+로그인되어 있지 않으면 "Claude 계정" 화면이 바로 나옵니다. [Claude 구독으로 로그인] → [브라우저 열기]로 로그인하고, 브라우저에 나온 코드를 복사해 앱에 붙여 넣으면 끝입니다. 나중에는 왼쪽 메뉴 아래 "Claude 계정"에서 확인하거나 다시 로그인할 수 있습니다.
 
 ## 자주 묻는 것
 

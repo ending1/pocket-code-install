@@ -260,3 +260,12 @@ body.dragging { cursor: col-resize; user-select: none; }
 .svc-tools { margin: -4px 10px 8px 29px; font: 12px/1.5 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
 .sheet-note a { color: #8ab4f8; }
 body.wide .svc-row:hover { background: var(--panel2); }
+/* Claude account sheet */
+.foot-row.warn .muted { color: var(--warn); }
+.sheet-note.err { color: var(--err); overflow-wrap: anywhere; }
+.login-step { display: flex; align-items: center; gap: 10px; padding: 8px 10px; font-size: 14px; }
+.login-step .num { flex: none; width: 22px; height: 22px; border-radius: 50%; background: var(--panel3); text-align: center; line-height: 22px; font-size: 12px; }
+.login-step a.btn { flex: none; text-decoration: none; }
+.code-row { display: flex; gap: 8px; padding: 4px 10px 8px 42px; }
+.code-input { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); color: inherit; font: 13px var(--mono); }
+.login-actions { display: flex; align-items: center; gap: 10px; padding: 8px 10px; flex-wrap: wrap; }

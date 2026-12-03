@@ -759,6 +759,7 @@ function renderSheet() {
   else if (sheetKind === 'mode') el.replaceChildren(...modeSheet());
   else if (sheetKind === 'usage') el.replaceChildren(...usageSheet());
   else if (sheetKind === 'mcp') el.replaceChildren(...mcpSheet());
+  else if (sheetKind === 'account') el.replaceChildren(...accountSheet());
 }
 
 let showMoreModels = false;
@@ -986,6 +987,147 @@ function mcpSheet() {
   return out;
 }
 
+// ------------------------------------------------------------------ Claude account (sign in from the app)
+//
+// The bridge runs `claude auth login` and hands over the sign-in URL. The phone's
+// browser opens it; after sign-in the page shows a code, which is pasted here and
+// sent back. If the browser hands the code over by itself, the poll sees "done".
+
+const LOGIN_ACTIVE = new Set(['starting', 'waiting', 'checking']);
+const AUTH_METHOD_KO = { 'claude.ai': 'Claude 구독', console_api_key: 'Console', oauth_token: '토큰', api_key: 'API 키' };
+let authPollTimer = null; let authShown = '';
+let loginCode = ''; let loginWanted = false; // loginWanted: "다시 로그인" pressed while signed in
+
+// Every read and every action bumps authSeq; an answer that left before the latest
+// change is dropped, so a slow poll cannot put back an older sign-in step.
+let authSeq = 0;
+async function fetchAuth(fresh) {
+  if (!state.info) return;
+  const my = ++authSeq;
+  const before = state.auth && state.auth.login.state;
+  try {
+    const r = await api('GET', '/api/auth' + (fresh ? '?fresh=1' : ''));
+    if (my !== authSeq) return; // a newer read or action owns the screen
+    state.auth = r;
+  } catch (e) { if (my === authSeq && sheetKind === 'account') toast('계정 상태를 못 받았습니다: ' + e.message); if (my !== authSeq) return; }
+  const a = state.auth;
+  if (a && before && before !== 'done' && a.login.state === 'done') {
+    loginWanted = false; loginCode = '';
+    toast('Claude에 로그인했습니다');
+  }
+  renderAuth();
+  clearTimeout(authPollTimer);
+  if (a && LOGIN_ACTIVE.has(a.login.state) && !document.hidden) authPollTimer = setTimeout(() => fetchAuth(), 2000);
+}
+
+function renderAuth() {
+  const a = state.auth;
+  $('#account-mini').textContent = !a ? '' : a.loggedIn ? (a.subscriptionType ? cap(a.subscriptionType) : '로그인됨') : a.loggedIn === false ? '로그인 필요' : '';
+  $('#btn-account').classList.toggle('warn', Boolean(a && a.loggedIn === false));
+  if (sheetKind !== 'account') return;
+  // Re-render only on a change, so a poll does not wipe the code field while typing.
+  const key = JSON.stringify([a, loginWanted]);
+  if (key === authShown) return;
+  authShown = key;
+  renderSheet();
+}
+const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+
+async function loginStart(method) {
+  authSeq++; loginCode = '';
+  state.auth = { ...(state.auth || {}), login: { state: 'starting' } };
+  renderAuth();
+  try {
+    const l = await api('POST', '/api/auth/login', method ? { method } : {});
+    state.auth = { ...state.auth, login: l };
+    if (l.state === 'starting') toast('로그인 주소를 아직 못 받았습니다. 잠시 뒤 다시 확인합니다');
+  } catch (e) { toast('로그인을 시작하지 못했습니다: ' + e.message); }
+  fetchAuth(true);
+}
+
+async function loginSendCode() {
+  const code = loginCode.trim();
+  if (!code) { toast('코드를 붙여 넣으세요'); return; }
+  authSeq++;
+  try {
+    const l = await api('POST', '/api/auth/code', { code });
+    loginCode = '';
+    state.auth = { ...state.auth, login: l };
+    renderAuth();
+  } catch (e) { toast('코드를 보내지 못했습니다: ' + e.message); }
+  fetchAuth();
+}
+
+async function loginCancel() {
+  authSeq++; loginWanted = false; loginCode = '';
+  try { await api('POST', '/api/auth/cancel'); } catch { /* the next read shows the state */ }
+  fetchAuth(true);
+}
+
+function accountSheet() {
+  const a = state.auth;
+  const out = [h('div', { class: 'sheet-title' }, 'Claude 계정',
+    h('button', { class: 'btn small', onclick: () => { fetchAuth(true); toast('새로 고치는 중…'); } }, '새로 고침'))];
+  if (!a) { out.push(h('div', { class: 'sheet-note' }, '계정 상태를 확인하는 중…')); return out; }
+  const l = a.login || { state: 'idle' };
+  if (a.loggedIn) {
+    const org = a.orgName && !/'s Organization$/.test(a.orgName) ? a.orgName : null; // the default personal org says nothing new
+    const sub = [a.subscriptionType ? cap(a.subscriptionType) + ' 플랜' : null, AUTH_METHOD_KO[a.authMethod] || a.authMethod, org].filter(Boolean).join(' · ');
+    out.push(h('div', { class: 'svc-row' }, h('span', { class: 'svc-dot ok' }),
+      h('div', { class: 'grow' }, h('div', { class: 'main' }, a.email || '로그인됨'), h('div', { class: 'sub' }, sub)),
+      LOGIN_ACTIVE.has(l.state) || loginWanted ? null : h('button', { class: 'btn small', onclick: () => { loginWanted = true; renderAuth(); } }, '다시 로그인')));
+    if (l.state === 'done' && state.sessionId) {
+      out.push(h('div', { class: 'sheet-note' }, '로그인 전에 시작한 세션은 예전 계정 상태 그대로입니다. ',
+        h('button', { class: 'btn small', onclick: () => { closeSheet(); startNew(currentCwd()); } }, '새 세션')));
+    }
+    if (!loginWanted && !LOGIN_ACTIVE.has(l.state)) return out;
+  } else if (a.loggedIn === false) {
+    out.push(h('div', { class: 'svc-row' }, h('span', { class: 'svc-dot bad' }),
+      h('div', { class: 'grow' }, h('div', { class: 'main' }, '로그인되어 있지 않습니다'), h('div', { class: 'sub' }, '로그인해야 Claude와 대화할 수 있습니다'))));
+  } else {
+    out.push(h('div', { class: 'sheet-note' }, '상태를 확인하지 못했습니다' + (a.error ? ': ' + a.error : '')));
+  }
+  out.push(h('div', { class: 'sheet-sep' }), ...loginSteps(l));
+  return out;
+}
+
+// The CLI's usual answers in Korean; anything else is shown as it came.
+function loginMsgKo(m) {
+  if (/full code|including the #/i.test(m)) return '코드가 잘렸습니다. 가운데 # 을 포함해 전체를 복사해 붙여 넣으세요.';
+  if (/wasn.t accepted|expired|already used/i.test(m)) return '코드가 맞지 않거나 만료되었습니다. 다시 로그인해 새 코드를 받으세요.';
+  if (/within 10 minutes/i.test(m)) return '10분 안에 코드를 받지 못했습니다.';
+  if (/did not finish/i.test(m)) return '로그인이 끝나지 않았습니다.';
+  return m;
+}
+
+function loginSteps(l) {
+  if (l.state === 'starting') return [h('div', { class: 'sheet-note' }, '로그인 주소를 받는 중…')];
+  if (l.state === 'checking') return [h('div', { class: 'sheet-note' }, '확인 중…')];
+  if (l.state === 'waiting') {
+    const input = h('input', { class: 'code-input', type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: '여기에 코드 붙여넣기',
+      oninput: (e) => { loginCode = e.target.value; }, onkeydown: (e) => { if (e.key === 'Enter' && !e.isComposing) loginSendCode(); } });
+    input.value = loginCode;
+    return [
+      l.message ? h('div', { class: 'sheet-note err' }, loginMsgKo(l.message)) : null,
+      h('div', { class: 'login-step' }, h('span', { class: 'num' }, '1'), h('div', { class: 'grow' }, '브라우저에서 Claude 계정으로 로그인하고 승인합니다.'),
+        h('a', { class: 'btn small primary', href: l.url, target: '_blank', rel: 'noopener noreferrer' }, '브라우저 열기')),
+      h('div', { class: 'login-step' }, h('span', { class: 'num' }, '2'), h('div', { class: 'grow' }, '화면에 나온 코드를 복사해 아래에 붙여 넣습니다. 브라우저가 알아서 끝내면 이 화면이 저절로 바뀝니다.')),
+      h('div', { class: 'code-row' }, input, h('button', { class: 'btn small primary', onclick: loginSendCode }, '확인')),
+      h('div', { class: 'sheet-note' }, h('button', { class: 'btn small', onclick: loginCancel }, '취소'), '  10분 안에 마쳐야 합니다'),
+    ];
+  }
+  const out = [];
+  // A cancel needs no note: the person pressed it (or it was an earlier attempt).
+  const why = { failed: '로그인하지 못했습니다', timeout: '시간이 지나 로그인을 멈췄습니다' }[l.state];
+  if (why) out.push(h('div', { class: 'sheet-note err' }, why + (l.message ? ' — ' + loginMsgKo(l.message) : '')));
+  out.push(h('div', { class: 'login-actions' },
+    h('button', { class: 'btn primary', onclick: () => loginStart('claudeai') }, why ? '다시 로그인' : 'Claude 구독으로 로그인'),
+    h('button', { class: 'btn small', onclick: () => loginStart('console') }, 'Console(API) 계정')));
+  if (state.auth && state.auth.loggedIn) out.push(h('div', { class: 'sheet-note' }, h('button', { class: 'btn small', onclick: () => { loginWanted = false; renderAuth(); } }, '그만두기'), '  새로 로그인하면 지금 계정을 대신합니다'));
+  else out.push(h('div', { class: 'sheet-note' }, 'Pro·Max 구독이면 위 버튼, API 요금제라면 Console을 고르세요.'));
+  return out;
+}
+
 // ------------------------------------------------------------------ files
 
 function rootOf(p) { return state.info.roots.filter((r) => p === r || p.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0]; }
@@ -1132,6 +1274,8 @@ async function start() {
   $('#root-select').replaceChildren(...state.info.roots.map((r) => h('option', { value: r }, r)));
   loadModels();
   fetchUsage();
+  // Not signed in yet (a fresh install): show the sign-in sheet first.
+  fetchAuth().then(() => { if (state.auth && state.auth.loggedIn === false && !sheetKind) openAccount(); });
   const last = load('pocketSession');
   if (last) {
     const s = await api('GET', '/api/sessions/' + last).catch(() => null);
@@ -1153,6 +1297,8 @@ document.addEventListener('visibilitychange', () => {
   // A browser drops its wake lock when the page is hidden: ask again on return.
   if (!nativeKeepOn && !document.hidden) { keepOn.active = false; keepOn.lock = null; updateKeepOn(); }
   if (!document.hidden && state.info) fetchUsage();
+  // Back from the browser after signing in: look at once.
+  if (!document.hidden && state.auth && (LOGIN_ACTIVE.has(state.auth.login.state) || sheetKind === 'account')) fetchAuth(true);
 });
 $('#btn-keepon').onclick = () => {
   keepOn.enabled = !keepOn.enabled;
@@ -1184,6 +1330,8 @@ $('#chip-mode').onclick = (e) => (sheetKind === 'mode' ? closeSheet() : openShee
 $('#btn-usage').onclick = (e) => { if (sheetKind === 'usage') closeSheet(); else { openSheet('usage', e.currentTarget); fetchUsage(); } };
 $('#btn-usage-row').onclick = () => { closeOverlays(); openSheet('usage', $('#btn-usage')); fetchUsage(); };
 $('#btn-mcp').onclick = () => { closeOverlays(); mcpPendingRetries = 0; openSheet('mcp', $('#btn-mcp')); fetchMcp(); };
+function openAccount() { closeOverlays(); authShown = ''; openSheet('account', $('#btn-account')); fetchAuth(); }
+$('#btn-account').onclick = openAccount;
 $('#sheet-scrim').onclick = closeSheet;
 window.addEventListener('resize', placeSheet);
 

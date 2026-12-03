@@ -282,11 +282,12 @@ EOF
 fi
 
 step 6/6 "Claude 로그인"
+# The app has its own sign-in screen (bridge 0.8): no need to paste codes into Termux.
 if ub test -s /root/.claude/.credentials.json; then ok "이미 로그인되어 있음"
-elif have_tty && ask "지금 Claude에 로그인할까요?" y; then
-  echo "  나오는 주소를 길게 눌러 브라우저로 열고, 로그인 후 받은 코드를 여기에 붙여넣으세요."
-  ub claude auth login </dev/tty || echo "  로그인을 마치지 못했습니다. 나중에 아래 명령으로 다시 하세요."
-else echo "  나중에 Termux에서:  proot-distro login ubuntu -- claude auth login"; fi
+else
+  echo "  Pocket Claude 앱을 열면 로그인 화면이 나옵니다. 앱에서 로그인하세요."
+  echo "  (Termux에서 하려면:  proot-distro login ubuntu -- claude auth login)"
+fi
 
 printf '\n%s설치 완료!%s Pocket Claude 앱을 열어 사용하세요.\n' "$c_ok" "$c_off"
 echo "  - 브리지 관리: pocket-bridge start | stop | status"
