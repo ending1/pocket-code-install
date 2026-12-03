@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -43,6 +43,11 @@ const CONFIG = {
 };
 
 const PERMISSION_MODES = new Set(['acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan']);
+const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._\-[\]]{0,63}$/;
+const CONTROL_TIMEOUT_MS = 20000;
+// The CLI reports the manual mode by its internal name "default".
+const normMode = (m) => (m === 'default' ? 'manual' : m);
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
@@ -171,11 +176,14 @@ async function readJson(req) {
 const sessions = new Map(); // id -> Session
 
 class Session {
-  constructor({ cwd, resume, model, permissionMode, previous }) {
+  constructor({ cwd, resume, model, effort, permissionMode, previous }) {
     this.id = resume || crypto.randomUUID();
     this.cwd = cwd;
     this.resumed = Boolean(resume);
-    this.model = model || null;
+    this.model = model || null; // what was asked for (an alias such as "opus" or a full name)
+    this.effort = effort || null;
+    this.applied = {}; // what the CLI says it runs with: { model, effort } (from get_settings)
+    this.title = null; // first user message, shown in the session list
     this.permissionMode = permissionMode || CONFIG.permissionMode;
     this.status = 'starting'; // starting | idle | busy | exited
     this.createdAt = Date.now();
@@ -199,6 +207,7 @@ class Session {
       '--permission-prompts', 'host', '--permission-prompt-tool', 'stdio'];
     if (this.resumed) args.push('--resume', this.id); else args.push('--session-id', this.id);
     if (this.model) args.push('--model', this.model);
+    if (this.effort) args.push('--effort', this.effort);
 
     this.proc = spawn(CONFIG.claudeBin, args, {
       cwd: this.cwd,
@@ -213,14 +222,23 @@ class Session {
       this.exitCode = code;
       for (const [rid] of this.pending) this.push({ kind: 'permission_resolved', requestId: rid, behavior: 'dropped' });
       this.pending.clear();
+      // Our own control requests will never be answered now.
+      const own = [...this.ownRequests.values()];
+      this.ownRequests.clear();
+      for (const cb of own) { try { cb({ subtype: 'error', error: 'session exited' }); } catch { /* ignore */ } }
       this.push({ kind: 'exited', code, signal });
       log('session', this.id, 'exited', code, signal);
     });
     this.proc.stdin.on('error', () => { /* process gone; exit handler reports it */ });
 
     this.control({ subtype: 'initialize' }, (resp) => {
+      if (this.status === 'exited') return;
       if (this.status === 'starting') this.status = 'idle';
+      const r = resp.response || {};
+      if (Array.isArray(r.models)) saveModels(r.models);
+      if (r.current_permission_mode) this.permissionMode = normMode(r.current_permission_mode);
       this.push({ kind: 'ready', ok: resp.subtype === 'success' });
+      this.refreshSettings().catch(() => { /* the app then shows the asked-for model only */ });
     });
   }
 
@@ -241,8 +259,66 @@ class Session {
   control(request, cb) {
     const rid = 'bridge-' + (++this.reqCounter);
     if (cb) this.ownRequests.set(rid, cb);
-    this.write({ type: 'control_request', request_id: rid, request });
+    try { this.write({ type: 'control_request', request_id: rid, request }); } catch (e) { this.ownRequests.delete(rid); throw e; }
     return rid;
+  }
+
+  // Control request that resolves with the CLI's answer, or fails with an HttpError.
+  controlP(request, ms = CONTROL_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+      let rid = null;
+      const t = setTimeout(() => { this.ownRequests.delete(rid); reject(new HttpError(504, 'Claude did not answer ' + request.subtype)); }, ms);
+      try {
+        rid = this.control(request, (resp) => {
+          clearTimeout(t);
+          if (resp.subtype === 'success') resolve(resp.response || {});
+          else reject(new HttpError(resp.error === 'session exited' ? 409 : 400, resp.error || request.subtype + ' failed'));
+        });
+      } catch (e) { clearTimeout(t); reject(e); }
+    });
+  }
+
+  async refreshSettings() {
+    const r = await this.controlP({ subtype: 'get_settings' });
+    const a = r.applied || {};
+    this.applied = { model: a.model || null, effort: a.effort || null };
+    this.pushSettings();
+  }
+
+  pushSettings() {
+    this.push({ kind: 'settings', model: this.model, resolvedModel: this.applied.model || this.info.model || null,
+      effort: this.applied.effort || null, permissionMode: this.permissionMode });
+  }
+
+  // Change model / effort / permission mode of the running CLI (the next turn uses them).
+  async applySettings(b) {
+    if (!b || typeof b !== 'object') throw new HttpError(400, 'JSON object required');
+    try {
+      await this.applySettingsInner(b);
+    } finally {
+      // Report what the CLI really runs with, also when a step failed part way.
+      this.lastActivity = Date.now();
+      await this.refreshSettings().catch(() => {});
+    }
+    return this.summary();
+  }
+
+  async applySettingsInner(b) {
+    if (b.permissionMode != null) {
+      if (!PERMISSION_MODES.has(b.permissionMode)) throw new HttpError(400, 'bad permissionMode');
+      const r = await this.controlP({ subtype: 'set_permission_mode', mode: b.permissionMode });
+      this.permissionMode = normMode(r.mode || b.permissionMode);
+    }
+    if (b.model != null) {
+      if (!MODEL_RE.test(b.model)) throw new HttpError(400, 'bad model');
+      await this.controlP({ subtype: 'set_model', model: b.model });
+      this.model = b.model;
+    }
+    if (b.effort != null) {
+      if (!EFFORTS.has(b.effort)) throw new HttpError(400, 'bad effort');
+      await this.controlP({ subtype: 'apply_flag_settings', settings: { effortLevel: b.effort } });
+      this.effort = b.effort;
+    }
   }
 
   push(ev) {
@@ -300,6 +376,10 @@ class Session {
     if (m.type === 'system' && m.subtype === 'init') {
       this.info = { claudeSessionId: m.session_id, model: m.model, cwd: m.cwd, permissionMode: m.permissionMode, tools: m.tools };
     }
+    if (m.type === 'system' && typeof m.permissionMode === 'string' && normMode(m.permissionMode) !== this.permissionMode) {
+      this.permissionMode = normMode(m.permissionMode); // changed by the CLI itself, e.g. on leaving plan mode
+      this.pushSettings();
+    }
     if (m.type === 'result') this.status = 'idle';
     this.push({ kind: 'claude', data: m });
   }
@@ -307,6 +387,7 @@ class Session {
   sendUser(text) {
     if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text required');
     this.write({ type: 'user', message: { role: 'user', content: text } });
+    if (!this.title) this.title = text.slice(0, 120);
     this.status = 'busy';
     this.lastActivity = Date.now();
     this.push({ kind: 'user_sent', text });
@@ -345,8 +426,9 @@ class Session {
 
   summary() {
     return {
-      id: this.id, cwd: this.cwd, status: this.status, resumed: this.resumed,
-      permissionMode: this.permissionMode, model: this.info.model || this.model,
+      id: this.id, cwd: this.cwd, status: this.status, resumed: this.resumed, title: this.title,
+      permissionMode: this.permissionMode, model: this.model, resolvedModel: this.applied.model || this.info.model || null,
+      effort: this.applied.effort || this.effort,
       createdAt: this.createdAt, lastActivity: this.lastActivity, lastSeq: this.seq,
       pendingPermissions: [...this.pending.values()], exitCode: this.exitCode, clients: this.clients.size,
     };
@@ -409,6 +491,49 @@ setInterval(() => {
     }
   }
 }, 60 * 1000).unref();
+
+// ---------------------------------------------------------------- models and usage
+
+// The model list comes from the CLI's initialize answer. It is kept on disk so the
+// app can show it before any session runs.
+const MODELS_FILE = path.join(CONFIG.stateDir, 'models.json');
+let MODELS = [];
+try { MODELS = JSON.parse(fs.readFileSync(MODELS_FILE, 'utf8')); if (!Array.isArray(MODELS)) MODELS = []; } catch { MODELS = []; }
+
+function saveModels(list) {
+  MODELS = list.filter((m) => m && typeof m.value === 'string').map((m) => ({
+    value: m.value, resolvedModel: m.resolvedModel || m.value, displayName: m.displayName || m.value,
+    description: m.description || '', overflow: Boolean(m.overflow), supportsEffort: Boolean(m.supportsEffort),
+    supportedEffortLevels: Array.isArray(m.supportedEffortLevels) ? m.supportedEffortLevels : [],
+  }));
+  fs.writeFile(MODELS_FILE, JSON.stringify(MODELS), { mode: 0o600 }, () => {});
+}
+
+// Plan limits (5-hour window, weekly). Needs a running CLI; the last answer is kept.
+let USAGE = null; // { at, data }
+
+function slimUsage(r) {
+  const rl = r.rate_limits || {};
+  const limits = Array.isArray(rl.limits) ? rl.limits.map((l) => ({
+    kind: l.kind, group: l.group, percent: l.percent_precise ?? l.percent ?? 0,
+    severity: l.severity || null, resetsAt: l.resets_at || null, active: Boolean(l.is_active),
+  })) : [];
+  if (!limits.length) { // older answer shape
+    if (rl.five_hour) limits.push({ kind: 'session', group: 'session', percent: rl.five_hour.utilization ?? 0, resetsAt: rl.five_hour.resets_at || null });
+    if (rl.seven_day) limits.push({ kind: 'weekly_all', group: 'weekly', percent: rl.seven_day.utilization ?? 0, resetsAt: rl.seven_day.resets_at || null });
+  }
+  return { plan: r.subscription_type || null, available: r.rate_limits_available !== false, limits,
+    sessionCostUsd: r.session ? r.session.total_cost_usd : null };
+}
+
+async function readUsage(preferId) {
+  const live = [...sessions.values()].filter((s) => s.alive() && s.status !== 'starting');
+  const s = (preferId && live.find((x) => x.id === preferId)) || live[0];
+  if (!s) return USAGE ? { ...USAGE, stale: true } : { at: null, data: null, stale: true };
+  const r = await s.controlP({ subtype: 'get_usage', detached: true, skip_behaviors: true });
+  USAGE = { at: Date.now(), data: slimUsage(r) };
+  return { ...USAGE, stale: false };
+}
 
 // ---------------------------------------------------------------- history (past sessions on disk)
 
@@ -721,15 +846,20 @@ async function handle(req, res) {
       if (!(await fsp.stat(cwd)).isDirectory()) throw new HttpError(400, 'cwd is not a directory');
       if (b.permissionMode && !PERMISSION_MODES.has(b.permissionMode)) throw new HttpError(400, 'bad permissionMode');
       if (b.resume != null && !/^[0-9a-f-]{36}$/.test(b.resume)) throw new HttpError(400, 'resume must be a session id');
-      if (b.model != null && !/^[A-Za-z0-9][A-Za-z0-9._\-[\]]{0,63}$/.test(b.model)) throw new HttpError(400, 'bad model');
+      if (b.model != null && !MODEL_RE.test(b.model)) throw new HttpError(400, 'bad model');
+      if (b.effort != null && !EFFORTS.has(b.effort)) throw new HttpError(400, 'bad effort');
       const existing = b.resume && sessions.get(b.resume);
       if (existing && existing.status !== 'exited') return sendJson(res, 200, existing.summary());
       const live = [...sessions.values()].filter((x) => x.status !== 'exited').length;
       if (live >= CONFIG.maxLiveSessions) throw new HttpError(429, `too many live sessions (max ${CONFIG.maxLiveSessions}); close one first`);
-      const s = new Session({ cwd, resume: b.resume, model: b.model, permissionMode: b.permissionMode, previous: existing || null });
+      const s = new Session({ cwd, resume: b.resume, model: b.model, effort: b.effort, permissionMode: b.permissionMode, previous: existing || null });
       // Snapshot the earlier turns before the CLI starts appending new ones, so
       // history and live events never overlap.
-      if (b.resume) s.history = await readTranscript(b.resume).catch((e) => ({ found: false, total: 0, items: [], error: e.message }));
+      if (b.resume) {
+        s.history = await readTranscript(b.resume).catch((e) => ({ found: false, total: 0, items: [], error: e.message }));
+        const first = s.history.items.find((it) => it.t === 'user');
+        if (first) s.title = first.text.slice(0, 120);
+      }
       sessions.set(s.id, s);
       s.start();
       log('session', s.id, s.resumed ? 'resumed' : 'started', 'in', cwd);
@@ -752,6 +882,7 @@ async function handle(req, res) {
     }
     if (parts[3] === 'ticket' && method === 'POST') return sendJson(res, 201, { ticket: issueTicket(s.id), ttlMs: TICKET_TTL_MS });
     if (parts[3] === 'history' && method === 'GET') return sendJson(res, 200, s.history || { found: false, total: 0, items: [] });
+    if (parts[3] === 'settings' && parts.length === 4 && method === 'POST') return sendJson(res, 200, await s.applySettings(await readJson(req)));
     if (parts[3] === 'messages' && method === 'POST') { s.sendUser((await readJson(req)).text); return sendJson(res, 202, { ok: true, seq: s.seq }); }
     if (parts[3] === 'permissions' && parts[4] && method === 'POST') { s.answer(parts[4], await readJson(req)); return sendJson(res, 200, { ok: true }); }
     if (parts[3] === 'interrupt' && method === 'POST') { s.interrupt(); return sendJson(res, 202, { ok: true }); }
@@ -763,6 +894,10 @@ async function handle(req, res) {
     }
     return sendJson(res, 404, { error: 'not found' });
   }
+
+  // --- models and plan usage
+  if (method === 'GET' && url.pathname === '/api/models') return sendJson(res, 200, { models: MODELS });
+  if (method === 'GET' && url.pathname === '/api/usage') return sendJson(res, 200, await readUsage(url.searchParams.get('session')));
 
   // --- read-only transcript of any past session (view without resuming)
   if (method === 'GET' && parts[1] === 'transcript' && parts.length === 3) {

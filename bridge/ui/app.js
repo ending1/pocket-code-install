@@ -4,19 +4,28 @@
 'use strict';
 
 const NATIVE = window.PocketNative || null;
+const $ = (s, el = document) => el.querySelector(s);
 // The tools screen exists only in the app (newer APKs); a browser or an older app hides the button.
 if (NATIVE && NATIVE.openTools) {
-  const b = document.getElementById('btn-tools');
-  if (b) { b.hidden = false; b.onclick = () => NATIVE.openTools(); }
+  const b = $('#btn-tools');
+  b.hidden = false; b.onclick = () => NATIVE.openTools();
 }
-const $ = (s, el = document) => el.querySelector(s);
 
 const state = {
   token: null, info: null,
   sessionId: null, es: null, status: null,
   toolCards: new Map(), permCards: new Map(),
   filesPath: null, viewerFile: null, editing: false,
+  models: [], usage: null,
+  cur: null, // settings of the open session: { model, resolvedModel, effort, permissionMode }
+  sessionCwd: null, newCwd: null,
 };
+
+// Model / effort / permission mode for new sessions; also updated when changed in a session.
+const prefs = (() => { try { return JSON.parse(load('pocketPrefs')) || {}; } catch { return {}; } })();
+if (!prefs.mode) prefs.mode = load('pocketMode') || 'manual';
+if (prefs.mode === 'bypassPermissions') prefs.mode = 'manual';
+function savePrefs() { store('pocketPrefs', JSON.stringify(prefs)); }
 
 // ------------------------------------------------------------------ utils
 
@@ -70,10 +79,15 @@ async function api(method, p, body, { raw = false } = {}) {
 const q = (o) => Object.entries(o).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
 
 function fmtSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(1) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
-function fmtTime(ms) {
-  const d = new Date(ms); const p = (x) => String(x).padStart(2, '0');
-  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+const pad2 = (x) => String(x).padStart(2, '0');
+function fmtTime(ms) { const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`; }
+function fmtClock(d) { const hr = d.getHours(); return `${hr < 12 ? '오전' : '오후'} ${hr % 12 || 12}:${pad2(d.getMinutes())}`; }
+function fmtAgo(ms) {
+  const m = Math.floor((Date.now() - ms) / 60000);
+  if (m < 1) return '방금'; if (m < 60) return m + '분 전'; if (m < 1440) return Math.floor(m / 60) + '시간 전';
+  return fmtTime(ms);
 }
+const baseName = (p) => (p || '').replace(/\/+$/, '').split('/').pop() || p;
 
 // Very small markdown: fenced code, inline code, bold, headings. Everything is escaped
 // because nodes are built with textContent.
@@ -102,42 +116,67 @@ function renderMarkdown(text) {
   return frag;
 }
 
-// ------------------------------------------------------------------ views
-
-function showView(name) {
-  for (const v of document.querySelectorAll('.view')) v.classList.toggle('active', v.id === 'view-' + name);
-  for (const t of document.querySelectorAll('.tab')) t.classList.toggle('active', t.dataset.view === name);
-  if (isWide()) { // all panes are on screen: make sure the asked-for one is open
-    if (name === 'files') setPane('right', true);
-    if (name === 'sessions') setPane('left', true);
-  }
-  if (name === 'files' && !state.filesPath && state.info) openDir(state.info.defaultCwd);
-  if (name === 'sessions') refreshSessions();
-}
-
-// ------------------------------------------------------------------ wide layout
-// At >= 900px (Samsung DeX, tablet, desktop browser) the three views sit side by
-// side. Pane sizes and open/closed state are remembered per device.
+// ------------------------------------------------------------------ layout
+// Phone: the session list is a drawer (☰) and the file browser a panel (📁), both
+// sliding over the chat. Wide (>= 900px: DeX, tablet, desktop): both sit beside
+// the chat; sizes and open/closed state are remembered per device.
 
 const WIDE = window.matchMedia('(min-width: 900px)');
 const isWide = () => document.body.classList.contains('wide');
 
 function setPane(side, open) {
   document.body.classList.toggle('hide-' + side, !open);
-  $('#btn-toggle-' + side).classList.toggle('on', open);
+  $(side === 'left' ? '#btn-menu' : '#btn-files').classList.toggle('on', open);
   store('pocketPane-' + side, open ? '1' : '0');
-  if (open && side === 'right' && !state.filesPath && state.info) openDir(state.info.defaultCwd);
-  if (open && side === 'left' && state.info) refreshSessions();
+  if (open) onPaneOpened(side);
 }
 const paneOpen = (side) => !document.body.classList.contains('hide-' + side);
+
+function onPaneOpened(side) {
+  if (!state.info) return;
+  if (side === 'left') refreshSessions();
+  if (side === 'right' && !state.filesPath) openDir(currentCwd());
+}
+
+function updateScrim() {
+  const any = !isWide() && (document.body.classList.contains('drawer-open') || document.body.classList.contains('files-open'));
+  $('#scrim').classList.toggle('hidden', !any);
+}
+function drawerOpen() { return isWide() ? paneOpen('left') : document.body.classList.contains('drawer-open'); }
+function filesOpen() { return isWide() ? paneOpen('right') : document.body.classList.contains('files-open'); }
+
+function openDrawer(open = true) {
+  if (isWide()) { setPane('left', open); return; }
+  document.body.classList.toggle('drawer-open', open);
+  if (open) { document.body.classList.remove('files-open'); onPaneOpened('left'); }
+  updateScrim();
+}
+function openFiles(open = true) {
+  if (!open && !closeViewer()) return; // the viewer lives inside the panel
+  if (isWide()) { setPane('right', open); return; }
+  document.body.classList.toggle('files-open', open);
+  if (open) { document.body.classList.remove('drawer-open'); onPaneOpened('right'); }
+  updateScrim();
+}
+// On the phone, the panels close once their job is done (a session picked, a file attached).
+function closeOverlays() {
+  if (isWide()) return;
+  if (document.body.classList.contains('files-open') && !closeViewer()) return;
+  document.body.classList.remove('drawer-open', 'files-open'); updateScrim();
+}
 
 function applyLayout() {
   const wide = WIDE.matches;
   document.body.classList.toggle('wide', wide);
-  if (!wide) return;
-  for (const side of ['left', 'right']) {
-    const saved = load('pocketPane-' + side);
-    setPane(side, saved == null ? true : saved === '1');
+  document.body.classList.remove('drawer-open', 'files-open');
+  updateScrim();
+  if (wide) {
+    for (const side of ['left', 'right']) {
+      const saved = load('pocketPane-' + side);
+      setPane(side, saved == null ? side === 'left' : saved === '1');
+    }
+  } else {
+    $('#btn-menu').classList.remove('on'); $('#btn-files').classList.remove('on');
   }
 }
 
@@ -153,8 +192,7 @@ for (const sp of document.querySelectorAll('.splitter')) {
       const W = window.innerWidth;
       const px = sp.dataset.side === 'left' ? e.clientX : W - e.clientX;
       const max = sp.dataset.side === 'left' ? W * 0.4 : W * 0.65;
-      const v = Math.round(Math.max(200, Math.min(max, px))) + 'px';
-      document.documentElement.style.setProperty(key, v);
+      document.documentElement.style.setProperty(key, Math.round(Math.max(200, Math.min(max, px))) + 'px');
     };
     const up = () => {
       sp.removeEventListener('pointermove', move); sp.removeEventListener('pointerup', up);
@@ -166,18 +204,17 @@ for (const sp of document.querySelectorAll('.splitter')) {
   sp.addEventListener('dblclick', () => { document.documentElement.style.removeProperty(key); store('pocketSplit' + key, null); });
 }
 
-WIDE.addEventListener('change', () => {
-  applyLayout();
-  if (isWide() && state.info) { refreshSessions(); if (paneOpen('right') && !state.filesPath) openDir(state.info.defaultCwd); }
-});
+WIDE.addEventListener('change', () => { applyLayout(); closeSheet(); });
 applyLayout();
 // Keep the session list (status dots, pending approvals) fresh while it is on screen.
-setInterval(() => { if (isWide() && paneOpen('left') && state.info && !document.hidden) refreshSessions(); }, 10000);
+setInterval(() => { if (drawerOpen() && state.info && !document.hidden) refreshSessions(); }, 10000);
+
+// ------------------------------------------------------------------ status
 
 function setStatus(status, ts) {
   if (status === 'busy' && state.status !== 'busy') state.busySince = ts || Date.now();
   state.status = status;
-  $('#status-dot').className = 'dot ' + (status || '');
+  $('#status-dot').className = 'dot ' + (status || 'none');
   $('#btn-stop').classList.toggle('hidden', status !== 'busy');
   if (status !== 'busy') {
     // Turn over: anything still marked running did not report a result.
@@ -239,7 +276,8 @@ function scrollDown(force) {
   const l = log();
   if (force || l.scrollHeight - l.scrollTop - l.clientHeight < 200) l.scrollTop = l.scrollHeight;
 }
-function sys(text, cls) { log().append(h('div', { class: 'sys ' + (cls || '') }, text)); scrollDown(); }
+function sys(text, cls) { log().append(h('div', { class: 'sys ' + (cls || '') }, text)); scrollDown(); updateEmpty(); }
+function updateEmpty() { $('#empty').classList.toggle('hidden', Boolean(state.sessionId) || log().children.length > 0); }
 
 function toolSummary(name, input) {
   input = input || {};
@@ -340,8 +378,12 @@ function resolvePerm(e) {
 function onEvent(e) {
   switch (e.kind) {
     case 'ready': if (state.status === 'starting') setStatus('idle'); break;
+    case 'settings':
+      state.cur = { model: e.model, resolvedModel: e.resolvedModel, effort: e.effort, permissionMode: e.permissionMode };
+      renderChips(); break;
     case 'user_sent':
       log().append(h('div', { class: 'msg user' }, e.text));
+      if (!state.title) { state.title = e.text; $('#session-label').textContent = e.text; }
       setStatus('busy', e.ts); state.busySince = e.ts; // a new turn starts the clock again
       scrollDown(true); break;
     case 'permission_request': addPermCard(e); tick(); break;
@@ -355,7 +397,7 @@ function onEvent(e) {
       break;
     case 'stderr':
       if (/dangerously-skip-permissions cannot be used with root/.test(e.text)) {
-        sys('bypassPermissions 모드는 Claude가 root 권한에서 실행을 거부합니다. 세션 탭에서 manual 또는 acceptEdits 모드로 새 세션을 시작하세요.', 'err');
+        sys('권한 무시 모드는 Claude가 root 권한에서 실행을 거부합니다. 다른 권한 모드로 새 세션을 시작하세요.', 'err');
       } else if (e.text.trim()) sys(e.text.trim().slice(0, 500), 'err');
       break;
     case 'bridge_error': sys('브리지 오류: ' + e.message, 'err'); break;
@@ -368,7 +410,7 @@ function onEvent(e) {
 
 function onClaude(m, ts) {
   if (m.type === 'system' && m.subtype === 'init') {
-    const b = $('#model-badge'); b.textContent = (m.model || '').replace(/^claude-/, ''); b.classList.remove('hidden');
+    if (state.cur && !state.cur.resolvedModel) { state.cur.resolvedModel = m.model; renderChips(); }
     return;
   }
   if (m.type === 'assistant') {
@@ -388,31 +430,62 @@ function onClaude(m, ts) {
     const secs = m.duration_ms ? (m.duration_ms / 1000).toFixed(1) + '초' : '';
     if (m.subtype !== 'success' || m.is_error) sys(`오류로 끝남 (${m.subtype}) ${secs}`, 'err');
     else sys('완료 · ' + secs);
+    fetchUsage(); // a turn just spent some of the plan limit
   }
 }
 
+function setHeader(title, cwd) {
+  $('#session-label').textContent = title;
+  $('#session-cwd').textContent = cwd || '';
+}
+
 async function connect(id) {
-  if (state.es) state.es.close();
+  if (state.es) { state.es.close(); state.es = null; }
   clearTimeout(state.reconnectTimer);
   state.sessionId = id; store('pocketSession', id);
-  state.lastSeq = 0; state.reconnectNoted = false;
+  state.lastSeq = 0; state.reconnectNoted = false; state.title = null;
   state.toolCards.clear(); state.permCards.clear();
-  log().replaceChildren();
-  $('#model-badge').classList.add('hidden');
+  log().replaceChildren(); updateEmpty();
+  setHeader('불러오는 중…', '');
   setStatus('starting');
-  showView('chat');
+  closeOverlays();
   try {
     const s = await api('GET', '/api/sessions/' + id);
     if (id !== state.sessionId) return;
-    $('#session-label').textContent = s.cwd + ' · ' + id.slice(0, 8);
+    state.sessionCwd = s.cwd; state.title = s.title;
+    state.cur = { model: s.model, resolvedModel: s.resolvedModel, effort: s.effort, permissionMode: s.permissionMode };
+    renderChips();
+    setHeader(s.title || '새 대화', s.cwd);
     // Wide: the file pane follows the session's folder unless already inside it.
     if (isWide() && paneOpen('right') && !(state.filesPath === s.cwd || (state.filesPath || '').startsWith(s.cwd + '/'))) openDir(s.cwd);
     if (s.resumed) await renderHistory(id);
     if (s.status !== 'starting') setStatus(s.status);
   } catch { /* the stream below reports problems */ }
   if (id === state.sessionId) openStream(id);
-  if (isWide() && paneOpen('left')) refreshSessions(); // mark the current session
+  if (drawerOpen()) refreshSessions(); // mark the current session
 }
+
+// "새 세션": an empty chat. The session itself starts with the first message, in
+// the folder shown under the greeting and with the chosen model and mode.
+function startNew(cwd) {
+  if (state.es) { state.es.close(); state.es = null; }
+  clearTimeout(state.reconnectTimer);
+  state.sessionId = null; store('pocketSession', null);
+  state.cur = null; state.title = null; state.sessionCwd = null;
+  state.toolCards.clear(); state.permCards.clear();
+  state.newCwd = cwd || state.newCwd || state.info.defaultCwd;
+  log().replaceChildren();
+  setHeader('새 세션', '');
+  $('#empty-cwd').textContent = state.newCwd;
+  setStatus(null);
+  renderChips();
+  updateEmpty();
+  closeOverlays();
+  if (drawerOpen()) refreshSessions();
+}
+
+// Folder the drawer's history and a new file browser start from.
+function currentCwd() { return state.sessionCwd || state.newCwd || state.filesPath || state.info.defaultCwd; }
 
 // Earlier turns of a resumed session, read by the bridge from the CLI's own log.
 async function renderHistory(id) {
@@ -471,63 +544,306 @@ async function openStream(id) {
   state.es = es;
 }
 
+let sending = false;
 async function send() {
   const input = $('#input');
   const text = input.value.trim();
-  if (!text) return;
-  if (!state.sessionId || state.status === 'exited') {
-    try { await newSession(state.filesPath || state.info.defaultCwd, $('#new-mode').value, true); }
-    catch (e) { toast(e.message); return; }
-  }
+  if (!text || sending) return;
+  sending = true; $('#btn-send').disabled = true;
   try {
+    if (!state.sessionId) await newSession(state.newCwd || currentCwd());
+    else if (state.status === 'exited') await resumeSession(state.sessionId, true);
     await api('POST', `/api/sessions/${state.sessionId}/messages`, { text });
     input.value = ''; autosize();
   } catch (e) { toast('전송 실패: ' + e.message); }
+  finally { sending = false; $('#btn-send').disabled = false; }
 }
 
 function autosize() { const i = $('#input'); i.style.height = 'auto'; i.style.height = Math.min(i.scrollHeight, window.innerHeight * 0.4) + 'px'; }
-function insertText(t) { const i = $('#input'); i.value = (i.value ? i.value.replace(/\s*$/, ' ') : '') + t; autosize(); showView('chat'); i.focus(); }
+function insertText(t) { const i = $('#input'); i.value = (i.value ? i.value.replace(/\s*$/, ' ') : '') + t; autosize(); closeOverlays(); i.focus(); }
 
 // ------------------------------------------------------------------ sessions
 
-async function newSession(cwd, permissionMode, quiet) {
-  const s = await api('POST', '/api/sessions', { cwd, permissionMode });
-  connect(s.id);
-  if (!quiet) toast('세션 시작: ' + s.cwd);
+async function newSession(cwd) {
+  const body = { cwd, permissionMode: prefs.mode || 'manual' };
+  if (prefs.model && prefs.model !== 'default') body.model = prefs.model;
+  if (prefs.effort) body.effort = prefs.effort;
+  const s = await api('POST', '/api/sessions', body);
+  await connect(s.id);
 }
 
-async function resumeSession(id) {
+async function resumeSession(id, quiet) {
   try {
-    const cwd = state.histCwd || state.info.defaultCwd;
     const live = await api('GET', '/api/sessions').then((r) => r.sessions.find((s) => s.id === id)).catch(() => null);
-    const s = await api('POST', '/api/sessions', { cwd: live ? live.cwd : cwd, resume: id });
-    connect(s.id);
-  } catch (e) { toast('이어가기 실패: ' + e.message); }
+    // Keep the model / effort / mode the session had (or the defaults for a past one).
+    const was = live || (id === state.sessionId && state.cur) || {};
+    const body = { cwd: live ? live.cwd : (state.sessionCwd || state.histCwd || state.info.defaultCwd), resume: id,
+      permissionMode: was.permissionMode || prefs.mode || 'manual' };
+    const model = was.model || prefs.model; const effort = was.effort || prefs.effort;
+    if (model && model !== 'default') body.model = model;
+    if (effort) body.effort = effort;
+    if (body.permissionMode === 'bypassPermissions') body.permissionMode = 'manual';
+    const s = await api('POST', '/api/sessions', body);
+    await connect(s.id);
+  } catch (e) { if (quiet) throw e; toast('이어가기 실패: ' + e.message); }
 }
+
+async function closeSession(id) {
+  try { await api('DELETE', '/api/sessions/' + id); } catch (e) { toast(e.message); }
+  setTimeout(refreshSessions, 800);
+}
+
+const STATUS_KO = { starting: '시작 중', idle: '대기', busy: '작업 중', exited: '종료됨' };
 
 let refreshSeq = 0;
 async function refreshSessions() {
+  if (!state.info) return;
   const seq = ++refreshSeq; // drop answers that a newer refresh has overtaken
-  const cwd = $('#new-cwd').value || state.filesPath || state.info.defaultCwd;
+  const cwd = currentCwd();
   state.histCwd = cwd;
   $('#hist-cwd').textContent = cwd;
+  let liveIds = new Set();
   try {
     const { sessions } = await api('GET', '/api/sessions');
     if (seq !== refreshSeq) return;
     const live = sessions.filter((s) => s.status !== 'exited');
-    $('#live-list').replaceChildren(...(live.length ? live.map((s) => h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : '') },
+    liveIds = new Set(live.map((s) => s.id));
+    $('#live-list').replaceChildren(...(live.length ? live.map((s) => h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : ''), onclick: () => connect(s.id) },
       h('span', { class: 'dot ' + s.status }),
-      h('div', { class: 'grow', onclick: () => connect(s.id) }, h('div', { class: 'main' }, s.cwd), h('div', { class: 'sub' }, s.id.slice(0, 8) + ' · ' + s.status + (s.pendingPermissions.length ? ' · 승인 대기 ' + s.pendingPermissions.length : ''))),
-      h('button', { class: 'btn small', onclick: async () => { await api('DELETE', '/api/sessions/' + s.id); refreshSessions(); } }, '닫기'),
-    )) : [h('div', { class: 'sys' }, '없음')]));
+      h('div', { class: 'grow' }, h('div', { class: 'main' }, s.title || baseName(s.cwd)), h('div', { class: 'sub' }, baseName(s.cwd) + ' · ' + (STATUS_KO[s.status] || s.status))),
+      s.pendingPermissions.length ? h('span', { class: 'badge-wait' }, '승인 ' + s.pendingPermissions.length) : null,
+      h('button', { class: 'x', title: '세션 닫기', onclick: (ev) => { ev.stopPropagation(); closeSession(s.id); } }, '✕'),
+    )) : [h('div', { class: 'empty-note' }, '실행 중인 세션 없음')]));
   } catch (e) { toast(e.message); }
   try {
-    const { sessions } = await api('GET', '/api/history?' + q({ cwd, limit: 30 }));
+    const { sessions } = await api('GET', '/api/history?' + q({ cwd, limit: 40 }));
     if (seq !== refreshSeq) return;
-    $('#hist-list').replaceChildren(...(sessions.length ? sessions.map((s) => h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : ''), onclick: () => resumeSession(s.id) },
-      h('div', { class: 'grow' }, h('div', { class: 'main' }, s.preview || '(내용 없음)'), h('div', { class: 'sub' }, fmtTime(s.mtime) + ' · ' + s.id.slice(0, 8) + (s.live ? ' · 실행 중' : ''))),
-    )) : [h('div', { class: 'sys' }, '이 폴더의 지난 대화 없음')]));
-  } catch (e) { $('#hist-list').replaceChildren(h('div', { class: 'sys err' }, e.message)); }
+    const past = sessions.filter((s) => !liveIds.has(s.id));
+    $('#hist-list').replaceChildren(...(past.length ? past.map((s) => h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : ''), onclick: () => resumeSession(s.id) },
+      h('div', { class: 'grow' }, h('div', { class: 'main' }, s.preview || '(내용 없음)'), h('div', { class: 'sub' }, fmtAgo(s.mtime))),
+    )) : [h('div', { class: 'empty-note' }, '이 폴더의 지난 대화 없음')]));
+  } catch (e) { $('#hist-list').replaceChildren(h('div', { class: 'empty-note' }, e.message)); }
+}
+
+// ------------------------------------------------------------------ model, effort, permission mode
+
+const EFFORT_KO = { low: '낮음', medium: '중간', high: '높음', xhigh: '매우 높음', max: '최대' };
+const MODES = [
+  { id: 'manual', short: '항상 묻기', name: '항상 묻기', desc: '도구를 쓸 때마다 앱에서 승인합니다' },
+  { id: 'acceptEdits', short: '편집 자동', name: '편집 자동 승인', desc: '파일 수정은 바로 하고, 명령 실행은 묻습니다' },
+  { id: 'plan', short: '계획', name: '계획 모드', desc: '살펴보고 계획만 세웁니다. 아무것도 바꾸지 않습니다' },
+  { id: 'auto', short: '자동', name: '자동', desc: 'Claude가 판단해 진행하고, 위험해 보이는 것만 묻습니다' },
+];
+const modeInfo = (id) => MODES.find((m) => m.id === id) || { id, short: id, name: id, desc: '' };
+
+// What the chips show: the open session's settings, or the defaults for a new one.
+function shown() {
+  if (state.sessionId && state.cur) return state.cur;
+  return { model: prefs.model || null, resolvedModel: null, effort: prefs.effort || null, permissionMode: prefs.mode || 'manual' };
+}
+
+function selectedModel(cur) {
+  const want = cur.model || 'default';
+  return state.models.find((m) => m.value === want)
+    || state.models.find((m) => m.resolvedModel === want || m.resolvedModel === cur.resolvedModel) || null;
+}
+
+// "Default (recommended)" is shown by the model it stands for, e.g. "Opus 5.5".
+function modelName(cur) {
+  const m = selectedModel(cur);
+  const resolved = cur.resolvedModel || (m && m.resolvedModel);
+  if (m && m.value !== 'default') return m.displayName;
+  const same = resolved && state.models.find((x) => x.value !== 'default' && x.resolvedModel === resolved);
+  if (same) return same.displayName;
+  if (resolved) return resolved.replace(/^claude-/, '');
+  return m ? '기본 모델' : (cur.model || '기본 모델');
+}
+
+function renderChips() {
+  const cur = shown();
+  const m = selectedModel(cur);
+  const effort = m && !m.supportsEffort ? null : cur.effort;
+  const chip = $('#chip-model');
+  chip.replaceChildren(h('b', null, modelName(cur)), effort ? ' ' + (EFFORT_KO[effort] || effort) : '', ' ▾');
+  const mode = modeInfo(cur.permissionMode || 'manual');
+  const cm = $('#chip-mode');
+  cm.replaceChildren('권한: ', h('b', null, mode.short), ' ▾');
+  cm.classList.toggle('warn', cur.permissionMode && cur.permissionMode !== 'manual');
+}
+
+async function loadModels() {
+  try { state.models = (await api('GET', '/api/models')).models || []; } catch { /* keep what we have */ }
+  renderChips();
+  if (sheetKind === 'model') renderSheet();
+}
+
+// Changes go to the running session right away (from its next turn) and are kept
+// as the defaults for new sessions too.
+async function applySetting(change) {
+  const keep = () => {
+    if (change.model != null) prefs.model = change.model;
+    if (change.effort != null) prefs.effort = change.effort;
+    if (change.permissionMode != null) prefs.mode = change.permissionMode;
+    savePrefs();
+  };
+  if (!state.sessionId || state.status === 'exited' || !state.cur) { keep(); renderChips(); return true; }
+  const id = state.sessionId; // the user may switch sessions while this runs
+  const take = (s) => {
+    if (id !== state.sessionId) return;
+    state.cur = { model: s.model, resolvedModel: s.resolvedModel, effort: s.effort, permissionMode: s.permissionMode };
+    renderChips();
+  };
+  try {
+    take(await api('POST', `/api/sessions/${id}/settings`, change));
+    keep();
+    return true;
+  } catch (e) {
+    toast('바꾸지 못했습니다: ' + e.message);
+    // Part of the change may still have happened: show what the session really uses.
+    try { take(await api('GET', '/api/sessions/' + id)); } catch { renderChips(); }
+    return false;
+  }
+}
+
+// ------------------------------------------------------------------ sheet (bottom sheet on the phone, popover when wide)
+
+let sheetKind = null; let sheetAnchor = null;
+function openSheet(kind, anchor) {
+  sheetKind = kind; sheetAnchor = anchor;
+  renderSheet();
+  $('#sheet').classList.remove('hidden'); $('#sheet-scrim').classList.remove('hidden');
+  for (const c of document.querySelectorAll('.chip, .ring')) c.classList.toggle('on', c === anchor);
+  placeSheet();
+}
+function closeSheet() {
+  sheetKind = null;
+  $('#sheet').classList.add('hidden'); $('#sheet-scrim').classList.add('hidden');
+  for (const c of document.querySelectorAll('.chip, .ring')) c.classList.remove('on');
+}
+function placeSheet() {
+  const sh = $('#sheet');
+  if (!isWide() || !sheetAnchor || !sheetAnchor.offsetParent) { sh.style.left = sh.style.bottom = ''; return; }
+  const r = sheetAnchor.getBoundingClientRect();
+  sh.style.bottom = Math.round(window.innerHeight - r.top + 8) + 'px';
+  sh.style.left = Math.round(Math.max(8, Math.min(window.innerWidth - 348, r.right - 340))) + 'px';
+}
+function renderSheet() {
+  const el = $('#sheet');
+  if (sheetKind === 'model') el.replaceChildren(...modelSheet());
+  else if (sheetKind === 'mode') el.replaceChildren(...modeSheet());
+  else if (sheetKind === 'usage') el.replaceChildren(...usageSheet());
+}
+
+let showMoreModels = false;
+function modelSheet() {
+  const cur = shown();
+  const sel = selectedModel(cur);
+  const live = Boolean(state.sessionId && state.status !== 'exited');
+  const out = [h('div', { class: 'sheet-title' }, '모델', h('span', { class: 'muted' }, live ? '다음 요청부터 적용' : '새 세션에 적용'))];
+  if (!state.models.length) {
+    out.push(h('div', { class: 'sheet-note' }, '세션을 한 번 시작하면 모델 목록이 나옵니다.'));
+    return out;
+  }
+  const row = (m) => h('button', { class: 'opt-row' + (sel === m ? ' sel' : ''), onclick: async () => {
+    if (sel !== m && await applySetting({ model: m.value })) renderSheet();
+  } },
+  h('span', { class: 'check' }, sel === m ? '✓' : ''),
+  h('div', { class: 'grow' }, h('div', { class: 'main' }, m.value === 'default' ? '기본값 (' + modelName({ model: 'default', resolvedModel: m.resolvedModel }) + ')' : m.displayName),
+    m.description ? h('div', { class: 'sub' }, m.description) : null));
+  const main = state.models.filter((m) => !m.overflow);
+  const more = state.models.filter((m) => m.overflow);
+  out.push(...main.map(row));
+  if (more.length) {
+    const open = showMoreModels || more.includes(sel);
+    out.push(h('button', { class: 'opt-row', onclick: () => { showMoreModels = !open; renderSheet(); } },
+      h('span', { class: 'check' }, ''), h('div', { class: 'grow' }, h('div', { class: 'main' }, '더 많은 모델')), h('span', { class: 'key' }, open ? '▴' : '▾')));
+    if (open) out.push(...more.map(row));
+  }
+  const levels = sel && sel.supportsEffort ? sel.supportedEffortLevels : [];
+  if (levels.length) {
+    out.push(h('div', { class: 'sheet-sep' }), h('div', { class: 'sheet-label' }, h('span', null, '노력'), h('span', null, '높을수록 깊이 생각하고 느려집니다')));
+    const curEffort = cur.effort; // unknown: nothing marked, so every level can be picked
+    out.push(h('div', { class: 'seg' }, ...levels.map((l) => h('button', { class: l === curEffort ? 'sel' : '', onclick: async () => {
+      if (l !== curEffort && await applySetting({ effort: l })) renderSheet();
+    } }, EFFORT_KO[l] || l))));
+  }
+  return out;
+}
+
+function modeSheet() {
+  const cur = shown();
+  const live = Boolean(state.sessionId && state.status !== 'exited');
+  const out = [h('div', { class: 'sheet-title' }, '권한 모드', h('span', { class: 'muted' }, live ? '바로 적용' : '새 세션에 적용'))];
+  for (const m of MODES) {
+    out.push(h('button', { class: 'opt-row' + (cur.permissionMode === m.id ? ' sel' : ''), onclick: async () => {
+      if (cur.permissionMode !== m.id && await applySetting({ permissionMode: m.id })) renderSheet();
+    } }, h('span', { class: 'check' }, cur.permissionMode === m.id ? '✓' : ''),
+    h('div', { class: 'grow' }, h('div', { class: 'main' }, m.name), h('div', { class: 'sub' }, m.desc))));
+  }
+  if (cur.permissionMode && !MODES.some((m) => m.id === cur.permissionMode)) {
+    out.push(h('div', { class: 'sheet-note' }, '지금 모드: ' + cur.permissionMode));
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ plan usage
+
+const LIMIT_KO = { session: '5시간 제한', weekly_all: '주간 · 모든 모델', weekly_opus: '주간 · Opus', weekly_sonnet: '주간 · Sonnet' };
+const limitName = (l) => LIMIT_KO[l.kind] || String(l.kind || '제한').replace(/_/g, ' ');
+
+function fmtReset(iso) {
+  if (!iso) return '';
+  const d = new Date(iso); if (isNaN(d)) return '';
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const day = '일월화수목금토'[d.getDay()];
+  return (sameDay ? '' : `${d.getMonth() + 1}/${d.getDate()}(${day}) `) + fmtClock(d) + '에 초기화';
+}
+const pctClass = (p) => (p >= 100 ? 'full' : p >= 80 ? 'warn' : '');
+
+let usageBusy = false;
+async function fetchUsage() {
+  if (usageBusy || !state.info) return;
+  usageBusy = true;
+  try {
+    const r = await api('GET', '/api/usage' + (state.sessionId ? '?' + q({ session: state.sessionId }) : ''));
+    if (r.data) state.usage = r;
+  } catch { /* keep the last numbers */ }
+  finally { usageBusy = false; }
+  renderUsage();
+  if (sheetKind === 'usage') renderSheet();
+}
+
+function renderUsage() {
+  const d = state.usage && state.usage.data;
+  const ring = $('#btn-usage');
+  const sess = d && d.limits.find((l) => l.kind === 'session');
+  const p = sess ? Math.max(0, Math.min(100, sess.percent)) : 0;
+  $('#ring-fg').style.strokeDasharray = `${(p * 0.88).toFixed(1)} 88`;
+  ring.className = 'ring ' + (sess ? pctClass(p) : 'unknown');
+  ring.title = sess ? `5시간 제한 ${Math.round(p)}%` : '사용량';
+  $('#usage-mini').textContent = d ? d.limits.slice(0, 2).map((l) => (l.kind === 'session' ? '5시간 ' : l.group === 'weekly' ? '주간 ' : '') + Math.round(l.percent) + '%').join(' · ') : '';
+}
+
+function usageSheet() {
+  const u = state.usage; const d = u && u.data;
+  const plan = d && d.plan ? d.plan.charAt(0).toUpperCase() + d.plan.slice(1) : '';
+  const out = [h('div', { class: 'sheet-title' }, '사용량' + (plan ? ' · ' + plan : ''),
+    h('button', { class: 'btn small', onclick: () => { fetchUsage(); toast('새로 고치는 중…'); } }, '새로 고침'))];
+  if (!d) {
+    out.push(h('div', { class: 'sheet-note' }, '세션이 실행 중일 때 Claude에게서 받아 옵니다. 세션을 시작한 뒤 다시 열어 보세요.'));
+    return out;
+  }
+  if (!d.limits.length) out.push(h('div', { class: 'sheet-note' }, '이 계정은 사용량 제한 정보가 없습니다.'));
+  for (const l of d.limits) {
+    const p = Math.max(0, Math.min(100, l.percent));
+    const bar = h('span'); bar.style.width = p + '%'; // CSSOM: the page CSP blocks style attributes
+    out.push(h('div', { class: 'usage-row' },
+      h('div', { class: 'top' }, h('span', null, limitName(l)), h('span', { class: 'muted' }, fmtReset(l.resetsAt) + '  ' + Math.round(l.percent) + '%')),
+      h('div', { class: 'bar ' + pctClass(p) }, bar)));
+  }
+  out.push(h('div', { class: 'sheet-note' }, (u.stale ? '실행 중인 세션이 없어 마지막으로 받은 값입니다 · ' : '') + fmtAgo(u.at) + ' 기준'));
+  return out;
 }
 
 // ------------------------------------------------------------------ files
@@ -541,9 +857,6 @@ async function openDir(p) {
     const r = await api('GET', '/api/fs/list?' + q({ path: p }));
     if (seq !== openDirSeq) return;
     state.filesPath = r.path;
-    $('#new-cwd').value = r.path;
-    // Wide: the history list beside it follows the folder being browsed.
-    if (isWide() && paneOpen('left') && state.histCwd !== r.path) refreshSessions();
     $('#btn-up').disabled = !r.parent;
     $('#btn-up').onclick = () => r.parent && openDir(r.parent);
     const root = rootOf(r.path);
@@ -615,11 +928,12 @@ async function saveEdit() {
 }
 
 function closeViewer() {
-  if (state.editing && !confirm('편집한 내용을 버릴까요?')) return;
+  if (state.editing && !confirm('편집한 내용을 버릴까요?')) return false;
   state.editing = false;
   $('#viewer').classList.add('hidden');
   for (const img of $('#viewer-body').querySelectorAll('img')) URL.revokeObjectURL(img.src);
   $('#viewer-body').replaceChildren();
+  return true;
 }
 
 async function search() {
@@ -658,8 +972,10 @@ window.pocketOnShared = function (payload) {
 
 // Called by the Android app on the back button. Return true when handled.
 window.pocketBack = function () {
+  if (sheetKind) { closeSheet(); return true; }
   if (!$('#viewer').classList.contains('hidden')) { closeViewer(); return true; }
-  if (!isWide() && !$('#view-chat').classList.contains('active')) { showView('chat'); return true; }
+  if (!isWide() && document.body.classList.contains('files-open')) { openFiles(false); return true; }
+  if (!isWide() && document.body.classList.contains('drawer-open')) { openDrawer(false); return true; }
   return false;
 };
 
@@ -671,29 +987,29 @@ async function start() {
   try { state.info = await api('GET', '/api/info'); }
   catch (e) {
     if (e.status === 401) { store('pocketToken', null); return askToken('토큰이 맞지 않습니다'); }
-    $('#session-label').textContent = '브리지 연결 실패: ' + e.message; return;
+    setHeader('브리지 연결 실패', e.message); return;
   }
   $('#root-select').replaceChildren(...state.info.roots.map((r) => h('option', { value: r }, r)));
-  $('#new-cwd').value = state.info.defaultCwd;
-  $('#new-mode').value = load('pocketMode') || 'manual';
-
-  if (isWide()) { // fill the side panes right away
-    if (paneOpen('right')) openDir(state.info.defaultCwd);
-    if (paneOpen('left')) refreshSessions();
-  }
+  loadModels();
+  fetchUsage();
   const last = load('pocketSession');
   if (last) {
     const s = await api('GET', '/api/sessions/' + last).catch(() => null);
     if (s && s.status !== 'exited') { connect(last); return; }
   }
-  showView(isWide() ? 'chat' : 'sessions');
+  startNew(state.info.defaultCwd);
+  if (isWide()) { if (paneOpen('right')) openDir(currentCwd()); if (paneOpen('left')) refreshSessions(); }
 }
 
 function askToken(msg) {
-  if (NATIVE) { $('#session-label').textContent = '앱에서 토큰을 받지 못했습니다'; return; }
+  if (NATIVE) { setHeader('앱에서 토큰을 받지 못했습니다', ''); return; }
   $('#token-dlg').classList.remove('hidden');
   if (msg) toast(msg);
 }
+
+// Usage numbers go stale; refresh now and then while the app is on screen.
+setInterval(() => { if (!document.hidden && state.sessionId && state.status !== 'exited') fetchUsage(); }, 120000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state.info) fetchUsage(); });
 
 $('#btn-token').onclick = () => { store('pocketToken', $('#token-input').value.trim()); $('#token-dlg').classList.add('hidden'); start(); };
 $('#btn-send').onclick = send;
@@ -705,21 +1021,36 @@ $('#input').addEventListener('keydown', (e) => {
   if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
   if (e.ctrlKey || e.metaKey || (isWide() && !e.shiftKey && !e.altKey)) { e.preventDefault(); send(); }
 });
-$('#btn-toggle-left').onclick = () => setPane('left', !paneOpen('left'));
-$('#btn-toggle-right').onclick = () => setPane('right', !paneOpen('right'));
+$('#btn-menu').onclick = () => openDrawer(!drawerOpen());
+$('#btn-drawer-close').onclick = () => openDrawer(false);
+$('#btn-files').onclick = () => openFiles(!filesOpen());
+$('#btn-files-close').onclick = () => openFiles(false);
+$('#scrim').onclick = closeOverlays;
+$('#btn-new').onclick = () => state.info && startNew(state.sessionCwd || state.newCwd || currentCwd());
+$('#btn-cwd').onclick = () => openFiles(true);
+$('#btn-here').onclick = () => { if (closeViewer()) startNew(state.filesPath); };
+$('#chip-model').onclick = (e) => { if (sheetKind === 'model') closeSheet(); else { loadModels(); openSheet('model', e.currentTarget); } };
+$('#chip-mode').onclick = (e) => (sheetKind === 'mode' ? closeSheet() : openSheet('mode', e.currentTarget));
+$('#btn-usage').onclick = (e) => { if (sheetKind === 'usage') closeSheet(); else { openSheet('usage', e.currentTarget); fetchUsage(); } };
+$('#btn-usage-row').onclick = () => { closeOverlays(); openSheet('usage', $('#btn-usage')); fetchUsage(); };
+$('#sheet-scrim').onclick = closeSheet;
+window.addEventListener('resize', placeSheet);
 
 // Global shortcuts for keyboard + mouse use.
-//   Esc     close the file viewer
-//   Ctrl+B  sessions pane, Ctrl+E  files pane (wide only)
+//   Esc     close the sheet, then the file viewer
+//   Ctrl+B  sessions, Ctrl+E  files
 //   Y / N   allow / deny the oldest open approval (not while typing)
 document.addEventListener('keydown', (e) => {
   if (e.isComposing) return;
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
-  if (e.key === 'Escape' && !$('#viewer').classList.contains('hidden')) { e.preventDefault(); closeViewer(); return; }
-  if (isWide() && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+  if (e.key === 'Escape') {
+    if (sheetKind) { e.preventDefault(); closeSheet(); return; }
+    if (!$('#viewer').classList.contains('hidden')) { e.preventDefault(); closeViewer(); return; }
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
     const k = e.key.toLowerCase();
-    if (k === 'b') { e.preventDefault(); setPane('left', !paneOpen('left')); return; }
-    if (k === 'e') { e.preventDefault(); setPane('right', !paneOpen('right')); return; }
+    if (k === 'b') { e.preventDefault(); openDrawer(!drawerOpen()); return; }
+    if (k === 'e') { e.preventDefault(); openFiles(!filesOpen()); return; }
   }
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
@@ -737,7 +1068,6 @@ $('#btn-kill').onclick = async () => {
   try { const r = await api('POST', `/api/sessions/${state.sessionId}/procs/kill`); toast(`${r.killed}개 종료`); setTimeout(pollProcs, 2500); }
   catch (e) { toast(e.message); }
 };
-for (const t of document.querySelectorAll('.tab')) t.onclick = () => showView(t.dataset.view);
 $('#root-select').onchange = (e) => openDir(e.target.value);
 $('#btn-mkdir').onclick = async () => {
   const name = prompt('새 폴더 이름'); if (!name) return;
@@ -749,12 +1079,7 @@ $('#search-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') searc
 $('#btn-close').onclick = closeViewer;
 $('#btn-edit').onclick = startEdit;
 $('#btn-save').onclick = saveEdit;
-$('#btn-attach').onclick = () => { const p = state.viewerFile?.path; closeViewer(); if (p) insertText(p + ' '); };
-$('#btn-new').onclick = async () => {
-  store('pocketMode', $('#new-mode').value);
-  if ($('#new-mode').value === 'bypassPermissions' && !confirm('승인 없이 모든 명령을 실행합니다. 계속할까요?')) return;
-  try { await newSession($('#new-cwd').value.trim(), $('#new-mode').value); } catch (e) { toast('시작 실패: ' + e.message); }
-};
-$('#new-cwd').addEventListener('change', refreshSessions);
+$('#btn-attach').onclick = () => { const p = state.viewerFile?.path; if (!closeViewer()) return; if (p) insertText(p + ' '); };
 
+renderChips();
 start();

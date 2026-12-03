@@ -8,48 +8,54 @@
 <link rel="stylesheet" href="/ui/app.css">
 </head>
 <body>
-<header id="top">
-  <div id="title">
-    <button id="btn-toggle-left" class="btn small wide-only" title="세션 목록 열기/닫기 (Ctrl+B)">☰</button>
-    <span id="status-dot" class="dot"></span>
-    <span id="session-label">세션 없음</span>
-  </div>
-  <div id="top-actions">
-    <span id="model-badge" class="badge hidden"></span>
-    <button id="btn-stop" class="btn small danger hidden">중지</button>
-    <button id="btn-toggle-right" class="btn small wide-only" title="파일 패널 열기/닫기 (Ctrl+E)">📁 파일</button>
-  </div>
-</header>
-
-<!-- Narrow screens: one view at a time, chosen with the bottom tabs.
-     Wide screens (body.wide, e.g. Samsung DeX): sessions | chat | files side by side. -->
-<main>
-  <!-- sessions (left pane when wide) -->
-  <section id="view-sessions" class="view">
-    <div class="card">
-      <h3>새 세션</h3>
-      <label class="field">작업 폴더 <input id="new-cwd" type="text"></label>
-      <label class="field">권한 모드
-        <select id="new-mode">
-          <option value="manual">manual · 모든 도구를 앱에서 승인</option>
-          <option value="acceptEdits">acceptEdits · 파일 수정은 자동 승인</option>
-          <option value="plan">plan · 계획만 세우고 실행 안 함</option>
-          <option value="bypassPermissions">bypassPermissions · 승인 없이 모두 실행 (root에서는 Claude가 거부)</option>
-        </select>
-      </label>
-      <button id="btn-new" class="btn primary">세션 시작</button>
+<!-- Phone: the session list is a drawer that slides in from the left (☰), the
+     file browser a panel that slides in from the right (📁).
+     Wide screens (body.wide, e.g. Samsung DeX): both sit beside the chat. -->
+<div id="app">
+  <aside id="drawer">
+    <div class="drawer-head">
+      <span class="brand"><span class="logo">✳</span> Pocket Claude</span>
+      <button id="btn-drawer-close" class="icon-btn narrow-only" title="닫기">✕</button>
     </div>
-    <h3 class="section-title">실행 중</h3>
-    <div id="live-list"></div>
-    <h3 class="section-title">지난 대화 <small id="hist-cwd"></small></h3>
-    <div id="hist-list"></div>
-    <button id="btn-tools" class="btn small" hidden>개발 도구 관리 (Java, Python 설치)</button>
-  </section>
+    <button id="btn-new" class="new-btn"><span class="plus">＋</span> 새 세션</button>
+    <div class="drawer-scroll">
+      <div class="nav-title">실행 중</div>
+      <div id="live-list"></div>
+      <div class="nav-title">최근 대화</div>
+      <div id="hist-cwd" class="nav-sub"></div>
+      <div id="hist-list"></div>
+    </div>
+    <div class="drawer-foot">
+      <button id="btn-usage-row" class="foot-row">
+        <span class="foot-icon">◔</span><span class="grow">사용량</span><span id="usage-mini" class="muted"></span>
+      </button>
+      <button id="btn-tools" class="foot-row" hidden>
+        <span class="foot-icon">⚒</span><span class="grow">개발 도구 관리</span><span class="muted">Java · Python</span>
+      </button>
+    </div>
+  </aside>
   <div id="split-left" class="splitter" data-var="--left-w" data-side="left"></div>
 
-  <!-- chat -->
-  <section id="view-chat" class="view active">
+  <section id="chat">
+    <header id="top">
+      <button id="btn-menu" class="icon-btn" title="세션 목록 (Ctrl+B)">☰</button>
+      <div id="title">
+        <div id="session-label">새 세션</div>
+        <div id="session-sub"><span id="status-dot" class="dot"></span><span id="session-cwd"></span></div>
+      </div>
+      <button id="btn-stop" class="btn small danger hidden">중지</button>
+      <button id="btn-files" class="icon-btn" title="파일 (Ctrl+E)">📁</button>
+    </header>
+
     <div id="log"></div>
+    <div id="empty" class="hidden">
+      <div class="empty-logo">✳</div>
+      <div class="empty-title">무엇을 도와드릴까요?</div>
+      <button id="btn-cwd" class="cwd-pick" title="작업 폴더 바꾸기">
+        <span class="muted">작업 폴더</span> <span id="empty-cwd"></span> <span class="muted">▾</span>
+      </button>
+    </div>
+
     <div id="working" class="hidden">
       <span class="spinner"></span>
       <span id="working-text">Claude 작업 중</span>
@@ -60,54 +66,65 @@
       <button id="btn-kill" class="btn small danger">모두 종료</button>
     </div>
     <div id="composer">
-      <textarea id="input" rows="1" placeholder="Claude에게 요청…" autocomplete="off"></textarea>
-      <button id="btn-send" class="btn primary">전송</button>
+      <div class="composer-box">
+        <textarea id="input" rows="1" placeholder="Claude에게 요청…" autocomplete="off"></textarea>
+        <div class="composer-bar">
+          <button id="chip-mode" class="chip" title="권한 모드"></button>
+          <span class="grow"></span>
+          <button id="chip-model" class="chip" title="모델과 노력"></button>
+          <button id="btn-usage" class="ring" title="사용량"><svg viewBox="0 0 36 36"><circle class="ring-bg" cx="18" cy="18" r="14"/><circle id="ring-fg" class="ring-fg" cx="18" cy="18" r="14"/></svg></button>
+          <button id="btn-send" class="send" title="보내기">↑</button>
+        </div>
+      </div>
     </div>
   </section>
   <div id="split-right" class="splitter" data-var="--right-w" data-side="right"></div>
 
-  <!-- files + viewer (right pane when wide) -->
   <aside id="pane-right">
-  <section id="view-files" class="view">
-    <div class="toolbar">
-      <select id="root-select"></select>
-      <button id="btn-up" class="btn small">↑ 위로</button>
-      <button id="btn-mkdir" class="btn small">새 폴더</button>
-      <label class="btn small">업로드<input id="upload" type="file" multiple hidden></label>
-    </div>
-    <div id="crumbs"></div>
-    <div class="toolbar">
-      <input id="search-q" type="search" placeholder="검색어">
-      <select id="search-mode"><option value="name">파일명</option><option value="content">내용</option></select>
-      <button id="btn-search" class="btn small">검색</button>
-    </div>
-    <div id="file-list"></div>
-  </section>
-
-  <!-- file viewer / editor: full-screen overlay when narrow, covers the file list when wide -->
-  <div id="viewer" class="overlay hidden">
-    <div class="overlay-head">
-      <span id="viewer-title"></span>
-      <div>
-        <button id="btn-attach" class="btn small primary">대화에 첨부</button>
-        <button id="btn-edit" class="btn small">편집</button>
-        <button id="btn-save" class="btn small primary hidden">저장</button>
-        <button id="btn-close" class="btn small">닫기</button>
+    <section id="view-files">
+      <div class="pane-head">
+        <span class="pane-title">파일</span>
+        <button id="btn-files-close" class="icon-btn narrow-only" title="닫기">✕</button>
       </div>
-    </div>
-    <div id="viewer-body"></div>
-  </div>
-  </aside>
-</main>
+      <div class="toolbar">
+        <select id="root-select"></select>
+        <button id="btn-up" class="btn small">↑ 위로</button>
+        <button id="btn-mkdir" class="btn small">새 폴더</button>
+        <label class="btn small">업로드<input id="upload" type="file" multiple hidden></label>
+        <button id="btn-here" class="btn small primary">여기서 새 세션</button>
+      </div>
+      <div id="crumbs"></div>
+      <div class="toolbar">
+        <input id="search-q" type="search" placeholder="검색어">
+        <select id="search-mode"><option value="name">파일명</option><option value="content">내용</option></select>
+        <button id="btn-search" class="btn small">검색</button>
+      </div>
+      <div id="file-list"></div>
+    </section>
 
-<nav id="tabs">
-  <button data-view="chat" class="tab active">대화</button>
-  <button data-view="files" class="tab">파일</button>
-  <button data-view="sessions" class="tab">세션</button>
-</nav>
+    <!-- file viewer / editor: covers the file panel -->
+    <div id="viewer" class="hidden">
+      <div class="overlay-head">
+        <span id="viewer-title"></span>
+        <div>
+          <button id="btn-attach" class="btn small primary">대화에 첨부</button>
+          <button id="btn-edit" class="btn small">편집</button>
+          <button id="btn-save" class="btn small primary hidden">저장</button>
+          <button id="btn-close" class="btn small">닫기</button>
+        </div>
+      </div>
+      <div id="viewer-body"></div>
+    </div>
+  </aside>
+</div>
+<div id="scrim" class="hidden"></div>
+
+<!-- bottom sheet (phone) / popover (wide): model, permission mode, usage -->
+<div id="sheet-scrim" class="hidden"></div>
+<div id="sheet" class="hidden" role="dialog"></div>
 
 <!-- token (browser mode only) -->
-<div id="token-dlg" class="overlay hidden">
+<div id="token-dlg" class="hidden">
   <div class="card">
     <h3>토큰 입력</h3>
     <p>Termux에서 <code>pocket-bridge token</code> 을 실행해 나온 값을 붙여넣으세요.</p>
