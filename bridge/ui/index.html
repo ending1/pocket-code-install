@@ -109,6 +109,7 @@
         <input id="search-q" type="search" placeholder="검색어">
         <select id="search-mode"><option value="name">파일명</option><option value="content">내용</option></select>
         <button id="btn-search" class="btn small">검색</button>
+        <button id="btn-replace" class="btn small" title="이 폴더의 여러 파일에서 찾아 바꾸기">바꾸기</button>
       </div>
       <div id="file-list"></div>
     </section>
@@ -130,9 +131,9 @@
         <button id="btn-undo" class="icon-btn" title="되돌리기 (Ctrl+Z)">↶</button>
         <button id="btn-redo" class="icon-btn" title="다시 하기 (Ctrl+Y)">↷</button>
         <button id="btn-find" class="icon-btn" title="찾기·바꾸기 (Ctrl+F)">⌕</button>
-        <button id="btn-goto" class="icon-btn" title="줄 이동 (Ctrl+Alt+G)">#</button>
-        <button id="btn-wrap" class="icon-btn" title="자동 줄바꿈">↵</button>
+        <button id="btn-outline" class="btn small" title="기호 목록 (Ctrl+Shift+O)">기호</button>
         <button id="btn-diff" class="btn small" title="바뀐 내용 보기">비교</button>
+        <button id="btn-more" class="icon-btn" title="정의로 이동, 사용처, 찾아 바꾸기, 설정">⋯</button>
       </div>
       <div id="ed-note" class="hidden"></div>
       <div id="viewer-body"></div>

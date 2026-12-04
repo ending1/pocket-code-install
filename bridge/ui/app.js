@@ -763,6 +763,9 @@ function renderSheet() {
   else if (sheetKind === 'usage') el.replaceChildren(...usageSheet());
   else if (sheetKind === 'mcp') el.replaceChildren(...mcpSheet());
   else if (sheetKind === 'account') el.replaceChildren(...accountSheet());
+  else if (sheetKind === 'outline') el.replaceChildren(...outlineSheet());
+  else if (sheetKind === 'edmore') el.replaceChildren(...edMoreSheet());
+  else if (sheetKind === 'hits') el.replaceChildren(...hitsSheet());
 }
 
 let showMoreModels = false;
@@ -1240,7 +1243,9 @@ function plainEditor({ parent, doc, readOnly, onChange }) {
 }
 
 const wrapPref = () => load('pocketEditorWrap') === '1';
-const tabFor = (p) => state.tabs.find((t) => t.kind !== 'diff' && (t.path === p || t.asked === p));
+const completePref = () => load('pocketEditorComplete') !== '0';
+const FILE_KINDS = new Set(['loading', 'text', 'media', 'other', 'error']); // tabs that show one file
+const tabFor = (p) => state.tabs.find((t) => FILE_KINDS.has(t.kind) && (t.path === p || t.asked === p));
 const activeTab = () => state.tabs.find((t) => t.id === state.activeTab) || null;
 const viewerShown = () => !$('#viewer').classList.contains('hidden');
 
@@ -1279,8 +1284,8 @@ function renderTabs() {
 // Toolbar and note line for the active tab.
 function renderBar() {
   const t = activeTab();
-  $('#viewer-title').textContent = t ? '‎' + (t.kind === 'diff' ? t.title : t.path) : ''; // LRM: the leading / stays in front under rtl
-  const fileTab = t && t.kind !== 'diff';
+  const fileTab = t && FILE_KINDS.has(t.kind);
+  $('#viewer-title').textContent = t ? '‎' + (fileTab ? t.path : t.title) : ''; // LRM: the leading / stays in front under rtl
   $('#btn-attach').classList.toggle('hidden', !fileTab);
   $('#btn-open').classList.toggle('hidden', !fileTab);
   $('#btn-open').textContent = NATIVE ? '앱으로 열기' : '내려받기';
@@ -1291,7 +1296,6 @@ function renderBar() {
     $('#btn-save').disabled = !t.dirty;
     for (const id of ['#btn-undo', '#btn-redo']) $(id).classList.toggle('hidden', !t.editing);
     $('#btn-undo').disabled = !t.ed.canUndo(); $('#btn-redo').disabled = !t.ed.canRedo();
-    $('#btn-wrap').classList.toggle('on', t.wrap);
     $('#btn-diff').disabled = !(t.dirty || t.prev != null || t.showingDiff);
     $('#btn-diff').textContent = t.showingDiff ? '비교 닫기' : '비교';
     $('#btn-diff').classList.toggle('primary', Boolean(t.showingDiff));
@@ -1319,7 +1323,7 @@ function activateTab(t) {
 function newTab(p, kind, label) {
   // Make room: drop the least recently used tab that has nothing unsaved.
   if (state.tabs.length >= MAX_TABS) {
-    const victim = state.tabs.filter((x) => !x.dirty && x.id !== state.activeTab).sort((a, b) => a.usedAt - b.usedAt)[0];
+    const victim = state.tabs.filter((x) => !x.dirty && !(x.undo && x.undo.length) && !x.applying && x.id !== state.activeTab).sort((a, b) => a.usedAt - b.usedAt)[0];
     if (victim) closeTab(victim, true);
   }
   const t = { id: ++tabSeq, path: p, asked: p, kind, label: label || baseName(p), el: h('div', { class: 'tab-pane hidden' }),
@@ -1347,10 +1351,16 @@ function closeTab(t, quiet) {
   return true;
 }
 
-async function openFile(p, size) {
+// line/col: put the cursor there once the text is shown (search hits, definitions).
+async function openFile(p, size, line, col) {
   const existing = tabFor(p);
-  if (existing) { showViewer(); activateTab(existing); return; }
+  if (existing) {
+    showViewer(); activateTab(existing);
+    if (line) { if (existing.ed) { if (existing.showingDiff) toggleDiff(existing); existing.ed.jumpTo(line, col); } else existing.goto = [line, col]; }
+    return;
+  }
   const t = newTab(p, 'loading');
+  if (line) t.goto = [line, col];
   t.el.append(h('div', { class: 'note' }, '불러오는 중…'));
   showViewer(); activateTab(t);
   await loadTab(t, size);
@@ -1384,11 +1394,21 @@ async function loadTab(t, size) {
     let CM = null;
     try { CM = await loadCM(); } catch { toast('편집기를 불러오지 못해 간단한 화면으로 엽니다'); }
     if (stale()) return;
-    t.kind = 'text'; t.path = f.path; t.content = f.content; t.hash = f.hash; t.mtime = f.mtime;
+    // Not UTF-8 (old Korean projects: EUC-KR): show it right, but read only; saving would break it.
+    let text = f.content; t.legacy = null;
+    if (f.utf8 === false) {
+      try { const b = await fetchRaw(p, 4 * 1024 * 1024); if (b) { text = new TextDecoder('euc-kr').decode(await b.arrayBuffer()); t.legacy = 'EUC-KR'; } } catch { /* keep the lossy text */ }
+      if (!t.legacy) t.legacy = 'UTF-8 아님';
+      if (stale()) return;
+    }
+    t.kind = 'text'; t.path = f.path; t.content = text; t.hash = f.hash; t.mtime = f.mtime;
     const host = h('div', { class: 'ed-host' });
     show(host);
     const make = CM ? CM.createEditor : plainEditor;
-    t.ed = make({ parent: host, doc: f.content, path: f.path, readOnly: true, wrap: t.wrap, onChange: () => onEdited(t) });
+    t.ed = make({ parent: host, doc: text, path: f.path, readOnly: true, wrap: t.wrap, complete: completePref(), onChange: () => onEdited(t) });
+    if (t.goto && t.ed.jumpTo) { const [ln, col] = t.goto; requestAnimationFrame(() => t.ed.jumpTo(ln, col)); }
+    t.goto = null;
+    if (t.legacy) setNote(t, { kind: 'info', text: `${t.legacy} 파일입니다. 저장하면 글자가 깨질 수 있어 여기서는 읽기만 됩니다.` });
     if (t.id === state.activeTab) renderTabs();
   } catch (e) {
     if (stale()) return;
@@ -1406,6 +1426,7 @@ function onEdited(t) {
 
 function toggleEdit() {
   const t = activeTab(); if (!t || !t.ed) return;
+  if (t.legacy && !t.editing) { toast(`${t.legacy} 파일은 여기서 편집할 수 없습니다 (UTF-8만)`); return; }
   if (t.showingDiff) toggleDiff(t);
   t.editing = !t.editing;
   t.ed.setReadOnly(!t.editing);
@@ -1438,6 +1459,7 @@ async function saveTab(t, baseHash) {
     renderTabs(); toast('저장됨');
   } catch (e) {
     if (e.status === 409 && e.body && e.body.conflict) return showConflict(t, e.body);
+    if (e.body && e.body.notUtf8) { toast('UTF-8이 아닌 파일(EUC-KR 등)이라 저장하지 않았습니다'); return; }
     toast('저장 실패: ' + e.message);
   } finally { t.saving = false; }
 }
@@ -1466,6 +1488,11 @@ async function checkTab(t) {
     const f = await api('GET', '/api/fs/read?' + q({ path: t.path }));
     if (f.binary || f.content == null) return;
     if (f.hash === t.hash) { t.mtime = f.mtime; return; }
+    if (!t.dirty && (t.legacy || f.utf8 === false)) { // decoded another way: load it again from scratch
+      t.ed.destroy(); t.ed = null; t.editing = false;
+      await loadTab(t);
+      return;
+    }
     if (!t.dirty) {
       t.prev = t.content;
       takeDisk(t, f);
@@ -1586,13 +1613,383 @@ function afterToolEdit(card, ts) {
 }
 
 
+// ---- code navigation: symbols in the file, definitions, uses (no language server:
+// the parse tree for this file, ripgrep plus declaration patterns for the project)
+
+const KIND_KO = { class: '클래스', interface: '인터페이스', enum: '열거형', record: '레코드', method: '메서드', constructor: '생성자',
+  field: '필드', function: '함수', variable: '변수', heading: '제목', table: '테이블', view: '뷰', procedure: '프로시저',
+  trigger: '트리거', index: '인덱스', 'unique index': '인덱스', package: '패키지', 'package body': '패키지 본문', sequence: '시퀀스', type: '타입', object: '객체' };
+const KIND_MARK = { class: 'C', interface: 'I', enum: 'E', record: 'R', method: 'm', constructor: 'c', field: 'f', function: 'ƒ', variable: 'v', heading: '#' };
+let outlineFilter = '';
+
+function outlineSheet() {
+  const t = activeTab();
+  if (!t || !t.ed || !t.ed.outline) return [h('div', { class: 'sheet-note' }, '열린 코드 파일이 없습니다')];
+  const all = t.ed.outline();
+  const cur = t.ed.cursorLine();
+  const here = all.filter((o) => o.line <= cur).pop();
+  const f = outlineFilter.toLowerCase();
+  const list = f ? all.filter((o) => o.name.toLowerCase().includes(f)) : all;
+  const input = h('input', { type: 'search', class: 'sheet-input', placeholder: '이름으로 거르기', value: outlineFilter });
+  const body = h('div', { class: 'sym-list' });
+  const draw = (items) => body.replaceChildren(...(items.length ? items.slice(0, 500).map((o) =>
+    h('button', { class: 'sym-row' + (o === here ? ' sel' : ''), style: `padding-left:${10 + Math.min(o.depth, 6) * 14}px`,
+      onclick: () => { closeSheet(); t.ed.jumpTo(o.line); t.ed.view && t.ed.view.focus(); } },
+    h('span', { class: 'sym-kind k-' + o.kind.replace(/\s+/g, '-'), title: KIND_KO[o.kind] || o.kind }, KIND_MARK[o.kind] || o.kind.slice(0, 1)),
+    h('span', { class: 'sym-name' }, o.name), h('span', { class: 'sym-line' }, String(o.line))))
+    : [h('div', { class: 'sheet-note' }, all.length ? '맞는 이름이 없습니다' : '이 파일에서 찾은 기호가 없습니다')]));
+  input.addEventListener('input', () => {
+    outlineFilter = input.value;
+    const g = outlineFilter.toLowerCase();
+    draw(g ? all.filter((o) => o.name.toLowerCase().includes(g)) : all);
+  });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { const b = body.querySelector('.sym-row'); if (b) b.click(); } });
+  draw(list);
+  if (isWide()) setTimeout(() => input.focus(), 0);
+  setTimeout(() => { const s = body.querySelector('.sym-row.sel'); if (s) s.scrollIntoView({ block: 'center' }); }, 0);
+  return [h('div', { class: 'sheet-title' }, '기호', h('span', { class: 'muted' }, `${all.length}개 · ${baseName(t.path)}`)), input, body];
+}
+
+function edMoreSheet() {
+  const t = activeTab();
+  if (!t || !t.ed) return [h('div', { class: 'sheet-note' }, '열린 코드 파일이 없습니다')];
+  const word = t.ed.wordAt ? t.ed.wordAt() : '';
+  const row = (main, sub, fn, key, on) => h('button', { class: 'opt-row', onclick: fn },
+    h('span', { class: 'check' }, on ? '✓' : ''), h('div', { class: 'grow' }, h('div', { class: 'main' }, main), sub ? h('div', { class: 'sub' }, sub) : null),
+    key ? h('span', { class: 'key' }, key) : null);
+  const nav = t.ed.jumpTo != null;
+  const wordSub = word ? `‘${word}’` : '커서를 이름 위에 두세요';
+  return [
+    h('div', { class: 'sheet-title' }, '편집기'),
+    nav ? row('정의로 이동', wordSub, () => { closeSheet(); goToDefinition(t); }, 'F12') : null,
+    nav ? row('사용처 찾기', wordSub, () => { closeSheet(); findUses(t); }, 'Shift+F12') : null,
+    nav ? row('프로젝트에서 찾아 바꾸기', word ? `‘${word}’로 시작` : '여러 파일을 한꺼번에', () => { closeSheet(); replaceFromEditor(t); }, 'Ctrl+Shift+H') : null,
+    row('줄 이동', null, () => { closeSheet(); if (t.showingDiff) toggleDiff(t); t.ed.gotoLine(); }, 'Ctrl+Alt+G'),
+    h('div', { class: 'sheet-sep' }),
+    row('자동 줄바꿈', null, () => { t.wrap = !t.wrap; t.ed.setWrap(t.wrap); store('pocketEditorWrap', t.wrap ? '1' : '0'); renderSheet(); }, null, t.wrap),
+    t.ed.setComplete ? row('자동 완성', '키워드와 파일 안의 단어', () => {
+      const on = !completePref(); store('pocketEditorComplete', on ? '1' : '0');
+      for (const x of state.tabs) if (x.ed && x.ed.setComplete) x.ed.setComplete(on);
+      renderSheet();
+    }, null, completePref()) : null,
+  ].filter(Boolean);
+}
+
+// Where to look for definitions: the nearest folder above the file with a project
+// marker, else the session's folder if the file is in it, else the file's folder.
+const PROJECT_MARKS = new Set(['.git', '.svn', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'settings.gradle', 'package.json', 'pyproject.toml', 'go.mod', '.project']);
+const projectRoots = new Map();
+async function projectRootOf(file) {
+  const dir = file.replace(/\/[^/]*$/, '') || '/';
+  if (projectRoots.has(dir)) return projectRoots.get(dir);
+  const top = state.info && rootOf(file);
+  let d = dir; let found = null;
+  for (let i = 0; i < 12 && d; i++) {
+    try {
+      const r = await api('GET', '/api/fs/list?' + q({ path: d }));
+      if ((r.entries || []).some((e) => PROJECT_MARKS.has(e.name))) { found = d; break; }
+    } catch { break; }
+    if (d === top || d === '/') break;
+    d = d.replace(/\/[^/]*$/, '') || '/';
+  }
+  const cwd = state.sessionCwd;
+  const root = found || (cwd && file.startsWith(cwd + '/') ? cwd : dir);
+  projectRoots.set(dir, root);
+  return root;
+}
+
+// Which files can hold the definition of a name used in this file.
+function globsFor(p) {
+  if (/\.java$/i.test(p)) return '*.java';
+  if (/\.(jsp|jspf|tag)$/i.test(p)) return '*.java,*.jsp,*.jspf,*.tag,*.js';
+  if (/\.(m?js|cjs|jsx|tsx?)$/i.test(p)) return '*.js,*.mjs,*.cjs,*.jsx,*.ts,*.tsx';
+  if (/\.py$/i.test(p)) return '*.py';
+  if (/\.(html?|xhtml)$/i.test(p)) return '*.js,*.html,*.htm';
+  if (/\.sql$/i.test(p)) return '*.sql';
+  if (/\.(xml|properties)$/i.test(p)) return '*.java,*.xml,*.properties';
+  return '';
+}
+
+let hits = null; // { title, note, items: [{ path, line, col, text }], more? }
+function hitsSheet() {
+  if (!hits) return [];
+  const out = [h('div', { class: 'sheet-title' }, hits.title, h('span', { class: 'muted' }, hits.items.length + '곳'))];
+  if (hits.note) out.push(h('div', { class: 'sheet-note' }, hits.note));
+  const list = h('div', { class: 'sym-list' });
+  let lastPath = null;
+  for (const x of hits.items.slice(0, 300)) {
+    if (x.path !== lastPath) { lastPath = x.path; list.append(h('div', { class: 'hit-file' }, shortPath(x.path))); }
+    list.append(h('button', { class: 'sym-row', onclick: () => { closeSheet(); openFile(x.path, null, x.line, x.col); } },
+      h('span', { class: 'sym-line' }, String(x.line)), h('span', { class: 'hit-text' }, x.text)));
+  }
+  out.push(list);
+  if (hits.more) out.push(h('button', { class: 'opt-row', onclick: hits.more.fn }, h('span', { class: 'check' }, ''), h('div', { class: 'grow main' }, hits.more.label)));
+  return out;
+}
+function shortPath(p) {
+  const r = (state.filesPath && rootOf(p)) || '';
+  return r && p.startsWith(r + '/') ? p.slice(r.length + 1) : p;
+}
+
+// ripgrep hits for a whole word, case as typed, in the project of file p.
+async function projectHits(p, name, perFile) {
+  const root = await projectRootOf(p);
+  const r = await api('GET', '/api/fs/search?' + q({ path: root, q: name, mode: 'content', word: 1, case: 1, glob: globsFor(p), perFile: perFile || 50, limit: 1000 }));
+  return { root, results: r.results.map((x) => ({ ...x, col: Math.max(0, x.text.indexOf(name)), text: x.text.trim().slice(0, 200) })), total: r.total };
+}
+
+let navBusy = false;
+async function goToDefinition(t) {
+  if (!t || !t.ed || !t.ed.wordAt || navBusy) return;
+  const name = t.ed.wordAt();
+  if (!name || !/^[\p{L}_$][\p{L}\p{N}_$.-]*$/u.test(name)) { toast('이름 위에 커서를 두고 다시 누르세요'); return; }
+  const cur = t.ed.cursorLine();
+  const local = t.ed.declsIn(name).map((d) => ({ path: t.path, line: d.line, col: d.col, text: d.text }));
+  const elsewhere = local.filter((d) => d.line !== cur);
+  if (local.length === 1 && elsewhere.length === 1) { t.ed.jumpTo(elsewhere[0].line, elsewhere[0].col); return; }
+  navBusy = true; toast(`‘${name}’ 정의를 찾는 중…`);
+  try {
+    const { results } = await projectHits(t.path, name, 50);
+    const isDecl = (pp) => (window.PocketCM ? window.PocketCM.declPatterns(name, pp) : () => false);
+    const tests = new Map();
+    const decls = results.filter((x) => x.path !== t.path && (tests.get(x.path) || tests.set(x.path, isDecl(x.path)).get(x.path))(x.text));
+    // A Java type: prefer the file named after it, and there the type line over constructors.
+    let own = decls.filter((x) => baseName(x.path).replace(/\.\w+$/, '') === name);
+    const typeLine = new RegExp(`\\b(class|interface|enum|record|@interface)\\s+${name.replace(/[$.]/g, '\\$&')}(?![\\w$])`);
+    if (own.length > 1 && own.some((x) => typeLine.test(x.text))) own = own.filter((x) => typeLine.test(x.text));
+    const all = [...local, ...(own.length ? own : decls)];
+    const choices = all.filter((d) => !(d.path === t.path && d.line === cur));
+    if (choices.length === 1) { const d = choices[0]; if (d.path === t.path) t.ed.jumpTo(d.line, d.col); else openFile(d.path, null, d.line, d.col); return; }
+    if (!choices.length) {
+      hits = { title: `‘${name}’ 사용처`, note: all.length ? '지금 줄이 선언입니다. 사용처를 보여 줍니다.' : '선언을 찾지 못해 사용처를 보여 줍니다.', items: results };
+    } else hits = { title: `‘${name}’ 정의 후보`, items: choices, more: { label: '사용처 모두 보기', fn: () => { closeSheet(); findUses(t, name); } } };
+    openSheet('hits', $('#btn-more'));
+  } catch (e) { toast('정의 찾기 실패: ' + e.message); } finally { navBusy = false; }
+}
+
+async function findUses(t, name) {
+  if (!t || !t.ed || navBusy) return;
+  name = name || t.ed.wordAt();
+  if (!name) { toast('이름 위에 커서를 두고 다시 누르세요'); return; }
+  navBusy = true; toast(`‘${name}’ 사용처를 찾는 중…`);
+  try {
+    const { results, total, root } = await projectHits(t.path, name, 100);
+    hits = { title: `‘${name}’ 사용처`, note: `${shortPath(root) || root}${total > results.length ? ` · 앞 ${results.length}곳만` : ''}`, items: results };
+    openSheet('hits', $('#btn-more'));
+  } catch (e) { toast('사용처 찾기 실패: ' + e.message); } finally { navBusy = false; }
+}
+
+// ---- find and replace across files (a tab of its own)
+
+async function replaceFromEditor(t) {
+  const word = t && t.ed && t.ed.wordAt ? t.ed.wordAt() : '';
+  const dir = t && FILE_KINDS.has(t.kind) ? await projectRootOf(t.path) : state.filesPath;
+  openReplace({ dir, q: word, word: Boolean(word), caseSensitive: Boolean(word), glob: t ? globsFor(t.path) : '' });
+}
+
+function openReplace(init) {
+  if (!init.dir) { toast('먼저 파일 목록에서 폴더를 여세요'); return; }
+  let t = state.tabs.find((x) => x.kind === 'tool' && x.tool === 'replace');
+  if (!t) { t = newTab(init.dir, 'tool', '찾아 바꾸기'); t.tool = 'replace'; t.rp = null; buildReplace(t); }
+  const f = t.form;
+  if (!t.applying) dropPreview(t, '');
+  f.dir = init.dir; f.dirLabel.textContent = init.dir;
+  if (init.q) f.find.value = init.q;
+  if (init.word != null) f.word.checked = init.word;
+  if (init.caseSensitive != null) f.caseS.checked = init.caseSensitive;
+  if (init.glob != null) f.glob.value = init.glob;
+  t.title = '찾아 바꾸기 · ' + init.dir;
+  openFiles(true); showViewer(); activateTab(t);
+  if (!f.find.value) f.find.focus();
+}
+
+function buildReplace(t) {
+  const chk = (label) => { const c = h('input', { type: 'checkbox' }); return [c, h('label', { class: 'rp-opt' }, c, label)]; };
+  const [caseS, caseL] = chk('대소문자'); const [word, wordL] = chk('단어 단위'); const [regex, regexL] = chk('정규식');
+  const find = h('input', { type: 'search', class: 'rp-input', placeholder: '찾을 내용', autocapitalize: 'off', spellcheck: 'false' });
+  const repl = h('input', { type: 'text', class: 'rp-input', placeholder: '바꿀 내용 (비우면 지움)', autocapitalize: 'off', spellcheck: 'false' });
+  const glob = h('input', { type: 'text', class: 'rp-input', placeholder: '파일 (예: *.java,*.jsp) 비우면 전부', autocapitalize: 'off', spellcheck: 'false' });
+  const dirLabel = h('span', { class: 'rp-dir' });
+  const status = h('div', { class: 'rp-status' });
+  const list = h('div', { class: 'rp-list' });
+  const previewBtn = h('button', { class: 'btn small primary', onclick: () => replacePreview(t) }, '미리 보기');
+  regexL.title = '브라우저(JavaScript) 정규식, 한 줄 안에서만 맞춥니다';
+  const applyBtn = h('button', { class: 'btn small', disabled: true, onclick: () => replaceApply(t) }, '바꾸기');
+  const undoBtn = h('button', { class: 'btn small hidden', onclick: () => replaceUndo(t) }, '방금 바꾼 것 되돌리기');
+  for (const el of [find, repl, glob]) el.addEventListener('keydown', (e) => { if (e.key === 'Enter') replacePreview(t); });
+  for (const el of [find, repl, glob, caseS, word, regex]) el.addEventListener('input', () => { if (t.rp && !t.rp.applied) dropPreview(t, '조건이 바뀌었습니다. 미리 보기를 다시 하세요.'); });
+  t.form = { find, repl, glob, caseS, word, regex, dirLabel, status, list, applyBtn, previewBtn, undoBtn, dir: t.path };
+  t.el.append(h('div', { class: 'rp' },
+    h('div', { class: 'rp-row' }, h('span', { class: 'muted' }, '폴더'), dirLabel),
+    find, repl,
+    h('div', { class: 'rp-row' }, caseL, wordL, regexL),
+    glob,
+    h('div', { class: 'rp-row' }, previewBtn, applyBtn, undoBtn),
+    status, list));
+}
+
+function dropPreview(t, why) {
+  if (t.rp && !t.rp.applied) t.rp = null;
+  t.form.list.replaceChildren(); t.form.status.textContent = why;
+  renderReplaceButton(t);
+}
+
+// $&, $1, $<name>, $$ in a regex replacement for one match; $` and $' stop at the line.
+function expandReplacement(tpl, match, groups, offset, line, named) {
+  return tpl.replace(/\$(\$|&|`|'|<([^>]*)>|(\d\d?))/g, (all, k, name, num) => {
+    if (k === '$') return '$';
+    if (k === '&') return match;
+    if (k === '`') return line.slice(0, offset);
+    if (k === "'") return line.slice(offset + match.length);
+    if (name != null) return named ? (named[name] ?? '') : all;
+    let i = Number(num);
+    if (num.length === 2 && i > groups.length) { i = Number(num[0]); return i >= 1 && i <= groups.length ? (groups[i - 1] ?? '') + num[1] : all; }
+    return i >= 1 && i <= groups.length ? (groups[i - 1] ?? '') : all;
+  });
+}
+
+// The matcher both the preview and the write use. Word = no letter/digit/_ on either side (Unicode aware).
+function replaceMatcher(f) {
+  const src = f.regex.checked ? f.find.value : f.find.value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const body = f.word.checked ? `(?<![\\p{L}\\p{N}_])(?:${src})(?![\\p{L}\\p{N}_])` : src;
+  return new RegExp(body, 'gu' + (f.caseS.checked ? '' : 'i'));
+}
+
+async function replacePreview(t) {
+  const f = t.form;
+  if (!f.find.value) { f.find.focus(); return; }
+  let re;
+  try { re = replaceMatcher(f); } catch (e) { f.status.textContent = '정규식 오류: ' + e.message; return; }
+  if (t.applying) return;
+  const literal = !f.regex.checked; const with_ = f.repl.value;
+  // One line at a time (\r kept aside), like ripgrep: a match never runs across lines.
+  let empty = false;
+  const replaceText = (text) => {
+    let count = 0;
+    const out = text.split('\n').map((full) => {
+      const cr = full.endsWith('\r'); const line = cr ? full.slice(0, -1) : full;
+      const next = line.replace(re, (...a) => {
+        count++; if (a[0] === '') empty = true;
+        if (literal) return with_;
+        const named = typeof a[a.length - 1] === 'object' ? a[a.length - 1] : undefined;
+        const n = named ? a.length - 3 : a.length - 2; // match, p1..pn, offset, string[, groups]
+        return expandReplacement(with_, a[0], a.slice(1, n), a[n], line, named);
+      });
+      return cr ? next + '\r' : next;
+    });
+    return { after: out.join('\n'), count };
+  };
+  const my = t.rp = { files: [], applied: false };
+  f.applyBtn.disabled = true; f.list.replaceChildren(); f.status.textContent = '찾는 중…';
+  let found;
+  try {
+    found = await api('GET', '/api/fs/search?' + q({ path: f.dir, q: f.find.value, mode: 'files', regex: f.regex.checked ? 1 : '',
+      case: f.caseS.checked ? 1 : '', word: f.word.checked ? 1 : '', glob: f.glob.value.trim(), limit: 300 }));
+  } catch (e) { if (t.rp === my) f.status.textContent = '찾기 실패: ' + e.message; return; }
+  if (t.rp !== my) return;
+  let files = 0; let places = 0; let skipped = 0; let legacy = 0;
+  const queue = [...found.results];
+  const one = async () => {
+    for (let x = queue.shift(); x; x = queue.shift()) {
+      let r;
+      try { r = await api('GET', '/api/fs/read?' + q({ path: x.path })); } catch { skipped++; continue; }
+      if (t.rp !== my) return;
+      // Not UTF-8 (EUC-KR): the text we got is lossy and writing it would break the file.
+      if (r.binary || r.utf8 === false || /\/\.(git|svn|hg)\//.test(r.path)) { skipped++; legacy += r.utf8 === false ? 1 : 0; continue; }
+      const { after, count } = replaceText(r.content);
+      if (empty) { my.bad = true; return; }
+      if (!count || after === r.content) continue; // ripgrep and the browser can differ on a regex: the browser decides
+      const open = tabFor(r.path);
+      const item = { path: r.path, hash: r.hash, before: r.content, after, count, checked: !(open && open.dirty), dirtyTab: Boolean(open && open.dirty) };
+      my.files.push(item); files++; places += count;
+      f.list.append(replaceItem(t, item));
+      f.status.textContent = `${files}개 파일 · ${places}곳`;
+    }
+  };
+  await Promise.all([one(), one(), one(), one()]);
+  if (t.rp !== my) return;
+  if (my.bad) { dropPreview(t, '빈 문자열에 맞는 곳이 있는 식은 쓸 수 없습니다 (예: \\b, a*)'); return; }
+  const cut = found.total > found.results.length ? ` (앞 ${found.results.length}개 파일만 봤습니다)` : '';
+  const skip = skipped ? ` · 건너뜀 ${skipped}개${legacy ? ` (UTF-8 아닌 파일 ${legacy}개)` : ''}` : '';
+  f.status.textContent = (files ? `${files}개 파일 · ${places}곳` : '바꿀 곳이 없습니다') + cut + skip;
+  renderReplaceButton(t);
+}
+
+function replaceItem(t, item) {
+  const box = h('input', { type: 'checkbox' }); box.checked = item.checked; box.disabled = item.dirtyTab;
+  box.addEventListener('change', () => { item.checked = box.checked; renderReplaceButton(t); });
+  // Lines stay lines (no match crosses one, the replacement has no line break), so line i before is line i after.
+  const was = item.before.split('\n'); const now = item.after.split('\n');
+  const samples = []; let changedLines = 0;
+  for (let i = 0; i < was.length; i++) {
+    if (was[i] === now[i]) continue;
+    changedLines++;
+    if (samples.length < 4) samples.push(h('div', { class: 'rp-sample' }, h('span', { class: 'sym-line' }, String(i + 1)),
+      h('div', { class: 'grow' }, h('div', { class: 'diff-del' }, was[i].trim().slice(0, 200)), h('div', { class: 'diff-add' }, now[i].trim().slice(0, 200)))));
+  }
+  return h('div', { class: 'rp-file' },
+    h('div', { class: 'rp-file-head' }, h('label', { class: 'rp-opt grow' }, box, h('span', { class: 'rp-path' }, shortPath(item.path))),
+      h('span', { class: 'muted' }, item.count + '곳'),
+      h('button', { class: 'btn small', onclick: () => {
+        const d = newTab(item.path, 'diff', '바꿈 ' + baseName(item.path)); d.title = `바꾼 뒤 · ${item.path}`;
+        const host = h('div', { class: 'ed-host' }); d.el.append(host); d.diff = makeDiff(host, item.before, item.after, item.path); activateTab(d);
+      } }, '비교')),
+    item.dirtyTab ? h('div', { class: 'sheet-note err' }, '열린 탭에 저장 안 된 편집이 있어 건너뜁니다') : null,
+    ...samples, changedLines > samples.length ? h('div', { class: 'sheet-note' }, `…외 ${changedLines - samples.length}줄`) : null);
+}
+
+function renderReplaceButton(t) {
+  const sel = t.rp ? t.rp.files.filter((x) => x.checked) : [];
+  const n = sel.reduce((a, x) => a + x.count, 0);
+  t.form.applyBtn.disabled = !sel.length || t.rp.applied || Boolean(t.applying);
+  t.form.previewBtn.disabled = Boolean(t.applying);
+  t.form.applyBtn.textContent = sel.length ? `${sel.length}개 파일 ${n}곳 바꾸기` : '바꾸기';
+  t.form.applyBtn.classList.toggle('primary', Boolean(sel.length));
+}
+
+async function replaceApply(t) {
+  const rp = t.rp; if (!rp || rp.applied) return;
+  const sel = rp.files.filter((x) => x.checked && !x.dirtyTab);
+  const n = sel.reduce((a, x) => a + x.count, 0);
+  if (!sel.length || !confirm(`${sel.length}개 파일에서 ${n}곳을 바꿀까요?`)) return;
+  rp.applied = true; t.applying = true; renderReplaceButton(t);
+  const done = []; const changed = []; const failed = [];
+  t.undo = done; // kept even when a new preview replaces rp
+  for (const x of sel) {
+    const open = tabFor(x.path);
+    if (open && open.dirty) { failed.push(x.path + ' (저장 안 된 편집)'); continue; }
+    try {
+      const r = await api('PUT', '/api/fs/write', { path: x.path, content: x.after, expectedHash: x.hash });
+      x.newHash = r.hash; done.push(x);
+      if (open) checkTab(open);
+    } catch (e) { (e.status === 409 ? changed : failed).push(x.path + (e.status === 409 ? '' : ` (${e.message})`)); }
+  }
+  t.applying = false; renderReplaceButton(t);
+  t.form.status.textContent = `${done.length}개 파일을 바꿨습니다` + (changed.length ? ` · 그 사이 바뀌어 건너뜀 ${changed.length}개` : '') + (failed.length ? ` · 실패 ${failed.length}개` : '');
+  if (changed.length || failed.length) t.form.status.append(h('div', { class: 'sheet-note err' }, [...changed, ...failed].map(shortPath).join('\n')));
+  t.form.undoBtn.classList.toggle('hidden', !done.length);
+  toast(`${done.length}개 파일을 바꿨습니다`);
+}
+
+async function replaceUndo(t) {
+  const done = t.undo; if (!done || !done.length || t.applying) return;
+  if (!confirm(`방금 바꾼 ${done.length}개 파일을 되돌릴까요? 그 뒤에 다시 바뀐 파일은 건너뜁니다.`)) return;
+  let ok = 0; const skipped = [];
+  for (const x of done) {
+    try { await api('PUT', '/api/fs/write', { path: x.path, content: x.before, expectedHash: x.newHash }); ok++; const open = tabFor(x.path); if (open) checkTab(open); } catch { skipped.push(x.path); }
+  }
+  t.undo = null;
+  t.form.undoBtn.classList.add('hidden');
+  t.form.status.textContent = `${ok}개 파일을 되돌렸습니다` + (skipped.length ? ` · 그 뒤에 바뀌어 건너뜀 ${skipped.length}개` : '');
+}
+
 async function search() {
   const qs = $('#search-q').value.trim(); if (!qs) return openDir(state.filesPath);
   const mode = $('#search-mode').value;
   try {
     const r = await api('GET', '/api/fs/search?' + q({ path: state.filesPath, q: qs, mode, limit: 200 }));
     $('#file-list').replaceChildren(h('div', { class: 'sys' }, `${r.total}건${r.total > r.results.length ? ' (앞 ' + r.results.length + '건 표시)' : ''}`),
-      ...r.results.map((x) => h('div', { class: 'entry', onclick: () => openFile(x.path) },
+      ...r.results.map((x) => h('div', { class: 'entry', onclick: () => openFile(x.path, null, x.line) },
         h('span', { class: 'icon' }, '📄'),
         h('div', { class: 'name' }, x.path.slice(state.filesPath.length + 1) + (x.line ? ':' + x.line : ''),
           x.text ? h('div', { class: 'hit-text' }, x.text.trim()) : null))));
@@ -1709,6 +2106,15 @@ window.addEventListener('resize', placeSheet);
 //   Y / N   allow / deny the oldest open approval (not while typing)
 document.addEventListener('keydown', (e) => {
   if (e.isComposing || e.defaultPrevented) return;
+  // Code navigation (keyboard, e.g. DeX): F12 definition, Shift+F12 uses, Ctrl+Shift+O symbols, Ctrl+Shift+H replace.
+  if (viewerShown()) {
+    const t = activeTab();
+    if (t && t.ed && t.ed.jumpTo) {
+      if (e.key === 'F12') { e.preventDefault(); if (e.shiftKey) findUses(t); else goToDefinition(t); return; }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); outlineFilter = ''; openSheet('outline', $('#btn-outline')); return; }
+    }
+  }
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') { e.preventDefault(); replaceFromEditor(activeTab()); return; }
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's' && viewerShown()) {
     const t = activeTab(); if (t && t.ed) { e.preventDefault(); if (t.dirty) saveTab(t); return; }
   }
@@ -1756,8 +2162,9 @@ const withEd = (fn) => () => { const t = activeTab(); if (t && t.ed) { if (t.sho
 $('#btn-undo').onclick = withEd((t) => t.ed.undo());
 $('#btn-redo').onclick = withEd((t) => t.ed.redo());
 $('#btn-find').onclick = withEd((t) => t.ed.toggleSearch());
-$('#btn-goto').onclick = withEd((t) => t.ed.gotoLine());
-$('#btn-wrap').onclick = withEd((t) => { t.wrap = !t.wrap; t.ed.setWrap(t.wrap); store('pocketEditorWrap', t.wrap ? '1' : '0'); });
+$('#btn-outline').onclick = (e) => { const t = activeTab(); if (t && t.ed) { if (t.showingDiff) toggleDiff(t); outlineFilter = ''; openSheet('outline', e.currentTarget); } };
+$('#btn-more').onclick = (e) => { const t = activeTab(); if (t && t.ed) openSheet('edmore', e.currentTarget); };
+$('#btn-replace').onclick = () => openReplace({ dir: state.filesPath, q: $('#search-q').value.trim() });
 $('#btn-diff').onclick = () => toggleDiff(activeTab());
 $('#btn-tabs').onclick = () => { if (!state.tabs.length) return; showViewer(); activateTab(activeTab() || state.tabs[state.tabs.length - 1]); };
 

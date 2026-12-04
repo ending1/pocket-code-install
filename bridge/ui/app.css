@@ -305,3 +305,32 @@ body.wide .svc-row:hover { background: var(--panel2); }
 #viewer-body video { width: 100%; max-height: 100%; display: block; background: #000; }
 #viewer-body audio { width: calc(100% - 20px); display: block; margin: 20px 10px; }
 #viewer-body .open-note { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+/* code navigation: symbols, definition/use lists */
+.sheet-input { width: calc(100% - 16px); margin: 0 8px 8px; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 15px; }
+.sym-list { display: flex; flex-direction: column; }
+.sym-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 10px; border: 0; background: none; color: inherit; text-align: left; font-size: 14px; }
+.sym-row:active, .sym-row.sel { background: var(--panel2); }
+body.wide .sym-row:hover { background: var(--panel2); }
+.sym-kind { flex: none; width: 18px; height: 18px; border-radius: 4px; font: 600 11px/18px var(--mono); text-align: center; background: var(--panel3); color: #c9c2b8; }
+.sym-kind.k-class, .sym-kind.k-interface, .sym-kind.k-enum, .sym-kind.k-record { background: #2c4a55; color: #a8e0ef; }
+.sym-kind.k-method, .sym-kind.k-function, .sym-kind.k-constructor { background: #3d2f55; color: #d8c2f8; }
+.sym-kind.k-field, .sym-kind.k-variable { background: #2f4530; color: #b6dca0; }
+.sym-name { flex: 1; min-width: 0; font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sym-line { flex: none; min-width: 2.5em; font: 11.5px var(--mono); color: var(--muted); text-align: right; }
+.sym-row .hit-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.hit-file { padding: 10px 10px 2px; font: 12px var(--mono); color: #8fb8e8; overflow-wrap: anywhere; }
+/* find and replace across files */
+.tab-pane .rp { position: absolute; inset: 0; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+.rp-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rp-row .btn { flex: none; white-space: nowrap; }
+.rp-input { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); font: 14px var(--mono); }
+.rp-opt { display: inline-flex; align-items: center; gap: 5px; font-size: 13.5px; min-width: 0; }
+.rp-dir { font: 12px var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+.rp-status { font-size: 13px; color: var(--muted); white-space: pre-line; }
+.rp-list { display: flex; flex-direction: column; gap: 8px; }
+.rp-file { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; display: flex; flex-direction: column; gap: 4px; }
+.rp-file-head { display: flex; align-items: center; gap: 8px; }
+.rp-file-head .btn { flex: none; }
+.rp-path { font: 12.5px var(--mono); overflow-wrap: anywhere; }
+.rp-sample { display: flex; gap: 6px; font: 12px var(--mono); }
+.rp-sample .diff-del, .rp-sample .diff-add { white-space: pre-wrap; word-break: break-all; padding: 0 4px; }

@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.10.0';
+const VERSION = '0.11.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -775,7 +775,8 @@ async function fsRead(res, p, raw) {
   if (st.size > CONFIG.maxReadBytes) return sendJson(res, 413, { error: 'file too large for text view', size: st.size });
   const buf = await fsp.readFile(real);
   if (buf.subarray(0, 8192).includes(0)) return sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, binary: true });
-  sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, hash: contentHash(buf), binary: false, content: buf.toString('utf8') });
+  // utf8:false: not valid UTF-8 (EUC-KR, say). content is then lossy, so the app must not write it back.
+  sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, hash: contentHash(buf), binary: false, utf8: isUtf8(buf), content: buf.toString('utf8') });
 }
 
 // Cheap "did it change?" check for files open in the editor.
@@ -788,6 +789,8 @@ async function fsStat(p) {
 
 // Short content fingerprint: the editor sends it back on save, so a change that
 // kept the same mtime (same-second writes, restored files) is still caught.
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
+function isUtf8(buf) { try { UTF8.decode(buf); return true; } catch { return false; } }
 function contentHash(buf) { return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32); }
 // Same hash, read in pieces: a file may have grown past the read limit since.
 function fileHash(real) {
@@ -838,6 +841,10 @@ async function fsWrite(body) {
       ? (await fileHash(real)) !== body.expectedHash
       : Math.abs(st.mtimeMs - body.expectedMtime) > 1;
     if (changed) throw new HttpError(409, 'file changed on disk since it was read', await conflictInfo(real, st));
+    // The app read it as UTF-8, which loses the bytes of EUC-KR and the like: writing it back would break the file.
+    if (body.expectedHash && st.size <= CONFIG.maxReadBytes && !isUtf8(await fsp.readFile(real))) {
+      throw new HttpError(422, 'file is not UTF-8 (EUC-KR?); saving from here would break its text', { notUtf8: true });
+    }
   }
   if (!st && body.expectedHash) throw new HttpError(409, 'file was deleted since it was read', { conflict: true, deleted: true });
   if (!st && body.createOnly === false) throw new HttpError(404, 'file does not exist');
@@ -863,14 +870,28 @@ async function fsMkdir(p) {
   return { path: real };
 }
 
-function fsSearch(rootPath, q, mode, limit) {
+// mode: name (file names), content (matching lines), files (files that match, for replace).
+// opt: { caseSensitive, word, regex, globs: ['*.java', ...], perFile }. A regex goes to
+// ripgrep's own engine, which runs in linear time.
+function fsSearch(rootPath, q, mode, limit, opt = {}) {
   return new Promise((resolve, reject) => {
     if (typeof q !== 'string' || !q) return reject(new HttpError(400, 'q required'));
-    const args = mode === 'name'
-      ? ['--files', '--hidden', '-g', '!.git', rootPath]
-      : ['-n', '-F', '-i', '--hidden', '-g', '!.git', '--max-columns', '300', '--max-count', '20', '-e', q, '--', rootPath];
-    execFile('rg', args, { maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout) => {
+    if (q.length > 1000) return reject(new HttpError(400, 'q too long'));
+    const globs = (opt.globs || []).flatMap((g) => ['-g', g]);
+    const match = ['-e', q];
+    // Version-control folders go last: a later -g wins in ripgrep, so a user's * cannot bring them back.
+    const vcs = ['-g', '!.git', '-g', '!.svn', '-g', '!.hg'];
+    const flags = [...(opt.regex ? [] : ['-F']), opt.caseSensitive ? '-s' : '-i', ...(opt.word ? ['-w'] : []), '--hidden', ...globs, ...vcs];
+    const args = mode === 'name' ? ['--files', '--hidden', ...globs, ...vcs, rootPath]
+      : mode === 'files' ? ['-l', ...flags, '--max-filesize', String(CONFIG.maxReadBytes), ...match, '--', rootPath]
+        : ['-n', ...flags, '--max-columns', '300', '--max-count', String(opt.perFile || 20), ...match, '--', rootPath];
+    execFile('rg', args, { maxBuffer: 32 * 1024 * 1024, timeout: 30000 }, (err, stdout, stderr) => {
+      if (err && err.code === 2 && !stdout && /regex|parse error/i.test(stderr || '')) return reject(new HttpError(400, 'bad regex: ' + redactText(String(stderr).trim().split('\n').slice(-3).join(' ')).slice(0, 300)));
       if (err && err.code !== 1 && !stdout) return reject(new HttpError(500, 'rg failed: ' + err.message));
+      if (mode === 'files') {
+        const files = stdout.split('\n').filter(Boolean);
+        return resolve({ mode, total: files.length, results: files.slice(0, limit).map((f) => ({ path: f })) });
+      }
       const lines = stdout.split('\n').filter(Boolean);
       if (mode === 'name') {
         const ql = q.toLowerCase();
@@ -1205,8 +1226,13 @@ async function handle(req, res) {
       case 'POST mkdir': return sendJson(res, 201, await fsMkdir((await readJson(req)).path));
       case 'GET search': {
         const root = await safePath(p || CONFIG.defaultCwd);
-        const mode = url.searchParams.get('mode') === 'name' ? 'name' : 'content';
-        return sendJson(res, 200, await fsSearch(root, url.searchParams.get('q'), mode, Math.min(Number(url.searchParams.get('limit')) || 200, 1000)));
+        const sp = url.searchParams;
+        const mode = ['name', 'files'].includes(sp.get('mode')) ? sp.get('mode') : 'content';
+        const globs = (sp.get('glob') || '').split(',').map((g) => g.trim()).filter(Boolean);
+        if (globs.length > 20 || globs.some((g) => g.length > 200 || /[\x00-\x1f]/.test(g))) throw new HttpError(400, 'bad glob');
+        const opt = { caseSensitive: sp.get('case') === '1', word: sp.get('word') === '1', regex: sp.get('regex') === '1', globs,
+          perFile: Math.min(Math.max(Number(sp.get('perFile')) || 20, 1), 1000) };
+        return sendJson(res, 200, await fsSearch(root, sp.get('q'), mode, Math.min(Number(sp.get('limit')) || 200, 1000), opt));
       }
       default: return sendJson(res, 404, { error: 'not found' });
     }
