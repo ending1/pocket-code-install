@@ -54,6 +54,7 @@
         <div id="session-sub"><span id="status-dot" class="dot"></span><span id="session-cwd"></span></div>
       </div>
       <button id="btn-stop" class="btn small danger hidden">중지</button>
+      <button id="btn-term" class="icon-btn term-icon" title="터미널 (Ctrl+`)">&gt;_</button>
       <button id="btn-files" class="icon-btn" title="파일 (Ctrl+E)">📁</button>
     </header>
 
@@ -103,6 +104,7 @@
         <button id="btn-mkdir" class="btn small">새 폴더</button>
         <label class="btn small">업로드<input id="upload" type="file" multiple hidden></label>
         <button id="btn-here" class="btn small primary">여기서 새 세션</button>
+        <button id="btn-here-term" class="btn small" title="이 폴더에서 터미널 열기">터미널</button>
       </div>
       <div id="crumbs"></div>
       <div class="toolbar">
@@ -141,6 +143,22 @@
   </aside>
 </div>
 <div id="scrim" class="hidden"></div>
+
+<!-- terminal (xterm.js, ui/term.js loaded on first use): covers the whole app -->
+<div id="term-view" class="hidden">
+  <div class="overlay-head">
+    <button id="btn-term-close" class="icon-btn" title="채팅으로 돌아가기">←</button>
+    <div id="term-tabs" role="tablist"></div>
+    <button id="btn-term-new" class="icon-btn" title="새 터미널">＋</button>
+    <button id="btn-term-font" class="icon-btn term-font" title="글자 크기">Aa</button>
+  </div>
+  <div id="term-host"></div>
+  <div id="term-keys"></div>
+  <div id="term-line">
+    <input id="term-input" type="text" placeholder="명령 입력 (한글 가능), Enter로 보내기" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send">
+    <button id="btn-term-send" class="btn small primary">보내기</button>
+  </div>
+</div>
 
 <!-- bottom sheet (phone) / popover (wide): model, permission mode, usage -->
 <div id="sheet-scrim" class="hidden"></div>
