@@ -15,7 +15,7 @@ const state = {
   token: null, info: null,
   sessionId: null, es: null, status: null,
   toolCards: new Map(), permCards: new Map(),
-  filesPath: null, viewerFile: null, editing: false,
+  filesPath: null,
   models: [], usage: null,
   cur: null, // settings of the open session: { model, resolvedModel, effort, permissionMode }
   sessionCwd: null, newCwd: null,
@@ -94,7 +94,7 @@ async function api(method, p, body, { raw = false } = {}) {
   catch (e) { state.verifiedAt = 0; throw e; }
   if (raw) { if (!r.ok) throw Object.assign(new Error('HTTP ' + r.status), { status: r.status }); return r; }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(j.error || 'HTTP ' + r.status), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(j.error || 'HTTP ' + r.status), { status: r.status, body: j });
   return j;
 }
 const q = (o) => Object.entries(o).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&');
@@ -313,7 +313,9 @@ function addToolCard(block, ts) {
     h('div', { class: 'tool-head', onclick: () => card.classList.toggle('open') },
       h('span', { class: 'tool-name' }, block.name), h('span', { class: 'tool-sum' }, toolSummary(block.name, block.input)),
       h('span', { class: 'tool-state' }, '실행 중')),
+    toolActions(block.name, block.input, () => card),
     body);
+  card.toolInput = block.input;
   state.toolCards.set(block.id, card);
   log().append(card);
   tick();
@@ -328,6 +330,7 @@ function addToolResult(block, ts) {
   if (block.is_error) card.classList.add('error');
   card.dataset.end = String(ts || Date.now());
   finishTool(card, block.is_error ? '오류' : '완료');
+  if (!block.is_error) afterToolEdit(card, ts);
   $('.tool-body', card).append(h('div', { class: 'sys' }, '결과'), h('pre', null, text.length > 20000 ? text.slice(0, 20000) + '\n…(생략)' : text));
 }
 
@@ -1191,89 +1194,397 @@ async function openExternal(p) {
 }
 window.pocketOnOpened = (r) => { if (r && !r.ok) toast('열지 못했습니다: ' + (r.error || '')); };
 
-function otherAppNote(text) {
+function otherAppNote(text, p) {
   return h('div', { class: 'note open-note' }, h('div', null, text),
-    h('button', { class: 'btn primary', onclick: () => openExternal(state.viewerFile.path) }, NATIVE ? '휴대폰 앱으로 열기' : '내려받기'));
+    h('button', { class: 'btn primary', onclick: () => openExternal(p) }, NATIVE ? '휴대폰 앱으로 열기' : '내려받기'));
 }
 
-// Replaces the viewer content, first letting go of any media shown before.
-function setViewer(...nodes) {
-  const body = $('#viewer-body');
-  for (const m of body.querySelectorAll('img, video, audio')) { if (m.pause) m.pause(); if (m.src.startsWith('blob:')) URL.revokeObjectURL(m.src); }
-  body.replaceChildren(...nodes);
+// ------------------------------------------------------------------ file viewer and editor (tabs)
+// Every opened file is a tab. Text files open in CodeMirror (ui/cm.js, loaded on first use),
+// read-only until 편집. Tabs stay when the viewer is hidden; only closing a tab drops it.
+// Saving sends the content hash it was based on; if the file changed meanwhile (Claude
+// edited it), the bridge answers 409 with the file as it is now and the tab shows the
+// difference. Open tabs are re-checked when shown and after Claude's Edit/Write on them.
+
+const MAX_TABS = 12;
+const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write']);
+state.tabs = []; state.activeTab = null;
+let tabSeq = 0;
+
+let cmLoading = null;
+function loadCM() {
+  if (window.PocketCM) return Promise.resolve(window.PocketCM);
+  if (!cmLoading) {
+    cmLoading = new Promise((resolve, reject) => {
+      const s = document.createElement('script'); s.src = '/ui/cm.js';
+      s.onload = () => (window.PocketCM ? resolve(window.PocketCM) : reject(new Error('no PocketCM')));
+      s.onerror = () => { s.remove(); reject(new Error('cm.js')); };
+      document.head.append(s);
+    }).catch((e) => { cmLoading = null; throw e; });
+  }
+  return cmLoading;
 }
 
-// Each open (and each close) bumps viewSeq; an answer for an older one is thrown away.
-let viewSeq = 0;
-async function openFile(p, size) {
-  const my = ++viewSeq;
-  const stale = () => my !== viewSeq;
-  state.viewerFile = { path: p }; state.editing = false;
-  $('#viewer-title').textContent = p;
-  $('#btn-edit').classList.add('hidden'); $('#btn-save').classList.add('hidden');
+// Plain textarea stand-in with the editor's interface, used if cm.js cannot load.
+function plainEditor({ parent, doc, readOnly, onChange }) {
+  const ta = h('textarea', { class: 'plain-ed', spellcheck: 'false', autocapitalize: 'off' });
+  ta.value = doc; ta.readOnly = readOnly; ta.addEventListener('input', () => onChange && onChange());
+  parent.append(ta);
+  return {
+    getText: () => ta.value, setText(t) { ta.value = t; },
+    setReadOnly(b) { ta.readOnly = b; if (!b) ta.focus(); }, setWrap(b) { ta.style.whiteSpace = b ? 'pre-wrap' : 'pre'; },
+    toggleSearch() { toast('이 화면에서는 찾기를 쓸 수 없습니다'); }, gotoLine() {},
+    undo() { document.execCommand('undo'); }, redo() { document.execCommand('redo'); },
+    canUndo: () => true, canRedo: () => true, scrollPos: () => null, restorePos() {}, destroy() { ta.remove(); },
+  };
+}
+
+const wrapPref = () => load('pocketEditorWrap') === '1';
+const tabFor = (p) => state.tabs.find((t) => t.kind !== 'diff' && (t.path === p || t.asked === p));
+const activeTab = () => state.tabs.find((t) => t.id === state.activeTab) || null;
+const viewerShown = () => !$('#viewer').classList.contains('hidden');
+
+function showViewer() { $('#viewer').classList.remove('hidden'); renderTabs(); }
+
+function closeViewer() { // hides the viewer; tabs and unsaved edits stay
+  pauseMedia(activeTab());
+  $('#viewer').classList.add('hidden');
+  renderTabsButton();
+  return true;
+}
+
+function pauseMedia(tab) { if (tab && tab.el) for (const m of tab.el.querySelectorAll('video, audio')) m.pause(); }
+
+function renderTabsButton() {
+  const b = $('#btn-tabs');
+  b.classList.toggle('hidden', !state.tabs.length);
+  const dirty = state.tabs.filter((t) => t.dirty).length;
+  b.textContent = `열린 파일 ${state.tabs.length}` + (dirty ? ` · 저장 안 됨 ${dirty}` : '');
+}
+
+function renderTabs() {
+  const bar = $('#tab-bar');
+  bar.replaceChildren(...state.tabs.map((t) => {
+    const b = h('div', { class: 'tab' + (t.id === state.activeTab ? ' on' : '') + (t.dirty ? ' dirty' : ''), role: 'tab', title: t.path },
+      h('span', { class: 'tab-name' }, t.label),
+      h('button', { class: 'tab-x', title: '탭 닫기', onclick: (e) => { e.stopPropagation(); closeTab(t); } }, t.dirty ? '●' : '×'));
+    b.addEventListener('click', () => activateTab(t));
+    return b;
+  }));
+  const on = bar.querySelector('.tab.on'); if (on) on.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  renderTabsButton();
+  renderBar();
+}
+
+// Toolbar and note line for the active tab.
+function renderBar() {
+  const t = activeTab();
+  $('#viewer-title').textContent = t ? '‎' + (t.kind === 'diff' ? t.title : t.path) : ''; // LRM: the leading / stays in front under rtl
+  const fileTab = t && t.kind !== 'diff';
+  $('#btn-attach').classList.toggle('hidden', !fileTab);
+  $('#btn-open').classList.toggle('hidden', !fileTab);
   $('#btn-open').textContent = NATIVE ? '앱으로 열기' : '내려받기';
-  setViewer(h('div', { class: 'note' }, '불러오는 중…'));
-  $('#viewer').classList.remove('hidden');
+  const text = t && t.kind === 'text' && t.ed;
+  $('#ed-bar').classList.toggle('hidden', !text);
+  if (text) {
+    $('#btn-edit').textContent = t.editing ? '보기' : '편집';
+    $('#btn-save').disabled = !t.dirty;
+    for (const id of ['#btn-undo', '#btn-redo']) $(id).classList.toggle('hidden', !t.editing);
+    $('#btn-undo').disabled = !t.ed.canUndo(); $('#btn-redo').disabled = !t.ed.canRedo();
+    $('#btn-wrap').classList.toggle('on', t.wrap);
+    $('#btn-diff').disabled = !(t.dirty || t.prev != null || t.showingDiff);
+    $('#btn-diff').textContent = t.showingDiff ? '비교 닫기' : '비교';
+    $('#btn-diff').classList.toggle('primary', Boolean(t.showingDiff));
+  }
+  const note = $('#ed-note');
+  if (t && t.note) {
+    note.className = 'ed-note ' + (t.note.kind || '');
+    note.replaceChildren(h('span', null, t.note.text), ...(t.note.actions || []).map(([label, fn, primary]) =>
+      h('button', { class: 'btn small' + (primary ? ' primary' : ''), onclick: fn }, label)));
+  } else { note.className = 'hidden'; note.replaceChildren(); }
+}
+
+function setNote(t, note) { t.note = note; if (t.id === state.activeTab) renderBar(); }
+
+function activateTab(t) {
+  const prev = activeTab();
+  if (prev && prev !== t) { pauseMedia(prev); prev.el.classList.add('hidden'); }
+  state.activeTab = t.id;
+  t.el.classList.remove('hidden');
+  t.usedAt = Date.now();
+  renderTabs();
+  if (t.kind === 'text') checkTab(t);
+}
+
+function newTab(p, kind, label) {
+  // Make room: drop the least recently used tab that has nothing unsaved.
+  if (state.tabs.length >= MAX_TABS) {
+    const victim = state.tabs.filter((x) => !x.dirty && x.id !== state.activeTab).sort((a, b) => a.usedAt - b.usedAt)[0];
+    if (victim) closeTab(victim, true);
+  }
+  const t = { id: ++tabSeq, path: p, asked: p, kind, label: label || baseName(p), el: h('div', { class: 'tab-pane hidden' }),
+    ed: null, diff: null, content: null, hash: null, mtime: 0, dirty: false, editing: false, wrap: wrapPref(),
+    prev: null, disk: null, note: null, showingDiff: false, usedAt: Date.now(), seq: 0, blobUrl: null };
+  state.tabs.push(t);
+  $('#viewer-body').append(t.el);
+  return t;
+}
+
+function closeTab(t, quiet) {
+  if (!quiet && t.dirty && !confirm(`${t.label}: 저장하지 않은 편집을 버릴까요?`)) return false;
+  t.seq++; // an answer still on the way is dropped
+  pauseMedia(t);
+  if (t.ed) t.ed.destroy(); if (t.diff) t.diff.destroy();
+  if (t.blobUrl) URL.revokeObjectURL(t.blobUrl);
+  t.el.remove();
+  const i = state.tabs.indexOf(t); state.tabs.splice(i, 1);
+  if (state.activeTab === t.id) {
+    state.activeTab = null;
+    const next = state.tabs[i] || state.tabs[i - 1];
+    if (next) activateTab(next); else closeViewer();
+  }
+  renderTabs();
+  return true;
+}
+
+async function openFile(p, size) {
+  const existing = tabFor(p);
+  if (existing) { showViewer(); activateTab(existing); return; }
+  const t = newTab(p, 'loading');
+  t.el.append(h('div', { class: 'note' }, '불러오는 중…'));
+  showViewer(); activateTab(t);
+  await loadTab(t, size);
+}
+
+async function loadTab(t, size) {
+  const my = ++t.seq; const stale = () => my !== t.seq;
+  const p = t.path;
+  const show = (...nodes) => { t.el.replaceChildren(...nodes); };
   const sizeText = size != null ? ` (${fmtSize(size)})` : '';
   try {
-    if (OTHER_APP.test(p)) { setViewer(otherAppNote('여기서는 볼 수 없는 형식입니다' + sizeText)); return; }
+    if (OTHER_APP.test(p)) { t.kind = 'other'; show(otherAppNote('여기서는 볼 수 없는 형식입니다' + sizeText, p)); return; }
     const media = IMG.test(p) ? 'img' : VIDEO.test(p) ? 'video' : AUDIO.test(p) ? 'audio' : null;
     if (media) {
-      const big = () => setViewer(otherAppNote('파일이 커서 휴대폰 앱으로 여는 것이 좋습니다' + sizeText));
+      t.kind = 'media';
+      const big = () => show(otherAppNote('파일이 커서 휴대폰 앱으로 여는 것이 좋습니다' + sizeText, p));
       if (size > MAX_MEDIA_BYTES) { big(); return; }
       const blob = await fetchRaw(p, MAX_MEDIA_BYTES); // size may be unknown (search results, reopen)
       if (stale()) return;
       if (!blob) { big(); return; }
       const typed = /\.svg$/i.test(p) ? new Blob([blob], { type: 'image/svg+xml' }) : blob; // the bridge sends svg as a plain download
-      const url = URL.createObjectURL(typed);
-      const el = media === 'img' ? h('img', { src: url, alt: p }) : h(media, { src: url, controls: true, playsinline: true, preload: 'metadata' });
-      el.addEventListener('error', () => { if (!stale()) setViewer(otherAppNote('이 형식은 여기서 재생/표시하지 못했습니다')); });
-      setViewer(el);
+      t.blobUrl = URL.createObjectURL(typed);
+      const el = media === 'img' ? h('img', { src: t.blobUrl, alt: p }) : h(media, { src: t.blobUrl, controls: true, playsinline: true, preload: 'metadata' });
+      el.addEventListener('error', () => { if (!stale()) show(otherAppNote('이 형식은 여기서 재생/표시하지 못했습니다', p)); });
+      show(el);
       return;
     }
     const f = await api('GET', '/api/fs/read?' + q({ path: p }));
     if (stale()) return;
-    if (f.binary) { setViewer(otherAppNote(`바이너리 파일 (${fmtSize(f.size)})`)); return; }
-    state.viewerFile = f;
-    const pre = h('pre', { class: 'code' });
-    const lines = f.content.split('\n');
-    if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
-    for (const l of lines) pre.append(h('span', { class: 'l' }, l || ' '));
-    setViewer(pre);
-    $('#btn-edit').classList.remove('hidden');
+    if (f.binary) { t.kind = 'other'; show(otherAppNote(`바이너리 파일 (${fmtSize(f.size)})`, p)); return; }
+    let CM = null;
+    try { CM = await loadCM(); } catch { toast('편집기를 불러오지 못해 간단한 화면으로 엽니다'); }
+    if (stale()) return;
+    t.kind = 'text'; t.path = f.path; t.content = f.content; t.hash = f.hash; t.mtime = f.mtime;
+    const host = h('div', { class: 'ed-host' });
+    show(host);
+    const make = CM ? CM.createEditor : plainEditor;
+    t.ed = make({ parent: host, doc: f.content, path: f.path, readOnly: true, wrap: t.wrap, onChange: () => onEdited(t) });
+    if (t.id === state.activeTab) renderTabs();
   } catch (e) {
     if (stale()) return;
-    setViewer(e.status === 413 ? otherAppNote('파일이 너무 커서 여기서는 표시할 수 없습니다 (2MB 초과)' + sizeText)
+    t.kind = 'error';
+    show(e.status === 413 ? otherAppNote('파일이 너무 커서 여기서는 표시할 수 없습니다 (2MB 초과)' + sizeText, p)
       : h('div', { class: 'note' }, '읽기 실패: ' + e.message));
+    renderBar();
   }
 }
 
-function startEdit() {
-  const f = state.viewerFile; if (!f || f.content == null) return;
-  state.editing = true;
-  const ta = h('textarea', { spellcheck: 'false' }); ta.value = f.content;
-  setViewer(ta);
-  $('#btn-edit').classList.add('hidden'); $('#btn-save').classList.remove('hidden');
+function onEdited(t) {
+  const dirty = t.ed.getText() !== t.content;
+  if (dirty !== t.dirty) { t.dirty = dirty; renderTabs(); } else if (t.id === state.activeTab) renderBar();
 }
 
-async function saveEdit() {
-  const f = state.viewerFile; const ta = $('#viewer-body textarea'); if (!f || !ta) return;
+function toggleEdit() {
+  const t = activeTab(); if (!t || !t.ed) return;
+  if (t.showingDiff) toggleDiff(t);
+  t.editing = !t.editing;
+  t.ed.setReadOnly(!t.editing);
+  if (t.editing && t.ed.view) t.ed.view.focus();
+  renderBar();
+}
+
+// Puts disk content into the editor (not dirty), keeping the place on screen.
+function takeDisk(t, d) {
+  const pos = t.ed.scrollPos();
+  t.content = d.content; t.hash = d.hash; t.mtime = d.mtime;
+  t.ed.setText(d.content); t.dirty = false; t.disk = null;
+  t.ed.restorePos(pos);
+  renderTabs();
+}
+
+async function saveTab(t, baseHash) {
+  if (!t || !t.ed || t.saving) return;
+  const text = t.ed.getText();
+  t.saving = true;
   try {
-    await api('PUT', '/api/fs/write', { path: f.path, content: ta.value, expectedMtime: f.mtime });
-    toast('저장됨'); openFile(f.path);
+    const body = { path: t.path, content: text };
+    if (baseHash === 'create') body.createOnly = true;
+    else if (baseHash !== null) body.expectedHash = baseHash || t.hash;
+    const r = await api('PUT', '/api/fs/write', body);
+    t.content = text; t.hash = r.hash; t.mtime = r.mtime; t.disk = null;
+    t.dirty = t.ed.getText() !== t.content; // typed more while saving?
+    setNote(t, null);
+    if (t.showingDiff) toggleDiff(t);
+    renderTabs(); toast('저장됨');
   } catch (e) {
-    toast(e.status === 409 ? '저장 안 됨: 그 사이 파일이 바뀌었습니다. 닫고 다시 여세요.' : '저장 실패: ' + e.message);
-  }
+    if (e.status === 409 && e.body && e.body.conflict) return showConflict(t, e.body);
+    toast('저장 실패: ' + e.message);
+  } finally { t.saving = false; }
 }
 
-function closeViewer() {
-  if (state.editing && !confirm('편집한 내용을 버릴까요?')) return false;
-  state.editing = false;
-  $('#viewer').classList.add('hidden');
-  viewSeq++; // an answer still on the way must not fill the closed viewer
-  setViewer();
-  return true;
+function showConflict(t, c) {
+  if (c.deleted) {
+    setNote(t, { kind: 'warn', text: '그 사이 파일이 지워졌습니다.', actions: [['다시 만들기', () => saveTab(t, 'create'), true]] });
+    return;
+  }
+  t.disk = c.content != null ? { content: c.content, hash: c.hash, mtime: c.mtime } : null;
+  const actions = [];
+  if (t.disk) actions.push(['차이 보기', () => showDiff(t, t.disk.content, t.ed.getText(), '디스크(지금) → 내 편집')]);
+  actions.push(['내 것으로 저장', () => saveTab(t, c.hash || null), true]);
+  if (t.disk) actions.push(['디스크 것 불러오기', () => { if (confirm('내 편집을 버리고 디스크의 내용을 불러올까요?')) { takeDisk(t, t.disk); setNote(t, null); } }]);
+  setNote(t, { kind: 'warn', text: '저장 안 됨: 그 사이 파일이 바뀌었습니다 (Claude 또는 다른 곳).', actions });
 }
+
+// Re-reads a text tab if the file changed on disk since it was loaded or saved.
+async function checkTab(t) {
+  if (!t || t.kind !== 'text' || !t.ed || t.checking) return;
+  t.checking = true;
+  try {
+    const s = await api('GET', '/api/fs/stat?' + q({ path: t.path }));
+    if (!s.exists) { setNote(t, { kind: 'warn', text: '파일이 지워졌습니다.' + (t.dirty ? ' 저장하면 다시 만듭니다.' : '') }); return; }
+    if (Math.abs(s.mtime - t.mtime) <= 1) return;
+    const f = await api('GET', '/api/fs/read?' + q({ path: t.path }));
+    if (f.binary || f.content == null) return;
+    if (f.hash === t.hash) { t.mtime = f.mtime; return; }
+    if (!t.dirty) {
+      t.prev = t.content;
+      takeDisk(t, f);
+      setNote(t, { kind: 'info', text: '파일이 바뀌어 새로 불러왔습니다.', actions: [['변경 보기', () => showDiff(t, t.prev, t.content, '이전 → 지금'), true], ['확인', () => setNote(t, null)]] });
+    } else {
+      t.disk = { content: f.content, hash: f.hash, mtime: f.mtime };
+      setNote(t, { kind: 'warn', text: '디스크의 파일이 바뀌었습니다. 내 편집은 아직 저장 전입니다.', actions: [
+        ['차이 보기', () => showDiff(t, t.disk.content, t.ed.getText(), '디스크(지금) → 내 편집')],
+        ['디스크 것 불러오기', () => { if (confirm('내 편집을 버리고 디스크의 내용을 불러올까요?')) { takeDisk(t, t.disk); setNote(t, null); } }]] });
+    }
+  } catch { /* offline or gone: try again next time */ } finally { t.checking = false; }
+}
+
+// Diff inside a text tab (replaces the editor until closed).
+function showDiff(t, original, modified, title) {
+  if (t.diff) { t.diff.destroy(); t.diff = null; }
+  const host = h('div', { class: 'ed-host diff-host' });
+  const head = h('div', { class: 'diff-title' }, title + (original === modified ? ' · 차이 없음' : ''));
+  const wrapEl = h('div', { class: 'diff-wrap' }, head, host);
+  t.el.firstChild.classList.add('hidden');
+  t.el.append(wrapEl);
+  t.diff = makeDiff(host, original, modified, t.path);
+  const destroy = t.diff.destroy;
+  t.diff.destroy = () => { destroy(); wrapEl.remove(); };
+  t.showingDiff = true;
+  renderBar();
+}
+
+function toggleDiff(t) {
+  if (!t) return;
+  if (t.showingDiff) {
+    if (t.diff) { t.diff.destroy(); t.diff = null; }
+    t.showingDiff = false; t.el.firstChild.classList.remove('hidden'); renderBar(); return;
+  }
+  if (t.dirty) showDiff(t, t.content, t.ed.getText(), '저장된 내용 → 내 편집');
+  else if (t.prev != null) showDiff(t, t.prev, t.content, '이전 → 지금');
+  else toast('비교할 변경이 없습니다');
+}
+
+function makeDiff(parent, original, modified, p) {
+  if (window.PocketCM) return window.PocketCM.createDiff({ parent, original, modified, path: p, wrap: wrapPref() });
+  parent.append(diffView(original, modified)); // fallback: plain -/+ lines
+  return { destroy() {} };
+}
+
+// ---- Claude's edits, from the chat
+
+// The file before one Edit/MultiEdit, rebuilt from the file now by undoing that edit.
+// null when that is not certain (the new text is not there exactly once, replace_all, ...).
+function undoEdits(now, edits) {
+  let s = now;
+  for (const e of [...edits].reverse()) {
+    if (e.replace_all || typeof e.new_string !== 'string' || typeof e.old_string !== 'string' || !e.new_string) return null;
+    const i = s.indexOf(e.new_string);
+    if (i < 0 || s.indexOf(e.new_string, i + 1) >= 0) return null;
+    s = s.slice(0, i) + e.old_string + s.slice(i + e.new_string.length);
+  }
+  return s;
+}
+
+async function showToolChange(card) {
+  const name = card.dataset.name; const input = card.toolInput;
+  const p = input && input.file_path; if (!p) return;
+  const key = 'change:' + card.dataset.id;
+  const old = state.tabs.find((x) => x.changeKey === key);
+  if (old) { showViewer(); activateTab(old); return; }
+  const t = newTab(p, 'diff', '변경 ' + baseName(p));
+  t.changeKey = key;
+  t.el.append(h('div', { class: 'note' }, '불러오는 중…'));
+  openFiles(true); showViewer(); activateTab(t);
+  try { await loadCM(); } catch { /* plain fallback */ }
+  const edits = name === 'MultiEdit' ? (input.edits || []) : name === 'Edit' ? [input] : null;
+  let original; let modified; let title;
+  if (edits) {
+    // The file right after the edit (live sessions), else as it is now: later edits may
+    // have moved things, so that one is only a guess and says so.
+    let now = card.after != null ? card.after : null; const guess = now == null;
+    if (guess) try { const f = await api('GET', '/api/fs/read?' + q({ path: p })); if (!f.binary) now = f.content; } catch { /* gone */ }
+    const before = now != null ? undoEdits(now, edits) : null;
+    if (before != null) { original = before; modified = now; title = `Claude의 수정${guess ? ' (지금 파일로 추정)' : ''} · ${p}`; }
+    else {
+      original = edits.map((e) => e.old_string || '').join('\n…\n');
+      modified = edits.map((e) => e.new_string || '').join('\n…\n');
+      title = `Claude의 수정 (바뀐 부분만) · ${p}`;
+    }
+  } else { // Write: the whole new text; the old one is known only if the file was open here
+    const open = tabFor(p);
+    original = open && open.prev != null && open.content === input.content ? open.prev : '';
+    modified = String(input.content || '');
+    title = original ? `Claude가 다시 쓴 파일 · ${p}` : `Claude가 쓴 내용 · ${p}`;
+  }
+  t.title = title;
+  t.el.replaceChildren();
+  const host = h('div', { class: 'ed-host' }); t.el.append(host);
+  t.diff = makeDiff(host, original, modified, p);
+  renderBar();
+}
+
+// Shown once the tool has succeeded (afterToolEdit).
+function toolActions(name, input, getCard) {
+  if (!EDIT_TOOLS.has(name) || !input || !input.file_path) return null;
+  const stop = (fn) => (e) => { e.stopPropagation(); fn(); };
+  return h('div', { class: 'tool-actions hidden' },
+    h('button', { class: 'btn small', onclick: stop(() => showToolChange(getCard())) }, '변경 보기'),
+    h('button', { class: 'btn small', onclick: stop(() => { openFiles(true); openFile(input.file_path); }) }, '파일 열기'));
+}
+
+// After Claude's Edit/Write succeeded: show the buttons, and in a live session keep the
+// file as it is now (for 변경 보기) and refresh it if it is open here.
+function afterToolEdit(card, ts) {
+  const name = card.dataset.name; const input = card.toolInput;
+  if (!EDIT_TOOLS.has(name) || !input || !input.file_path) return;
+  const acts = $('.tool-actions', card); if (acts) acts.classList.remove('hidden');
+  if (ts && Date.now() - ts > 15000) return; // from history: the file has moved on since
+  if (name !== 'Write') api('GET', '/api/fs/read?' + q({ path: input.file_path })).then((f) => { if (!f.binary) card.after = f.content; }).catch(() => {});
+  const t = tabFor(input.file_path);
+  if (t) setTimeout(() => checkTab(t), 300);
+}
+
 
 async function search() {
   const qs = $('#search-q').value.trim(); if (!qs) return openDir(state.filesPath);
@@ -1312,7 +1623,7 @@ window.pocketOnShared = function (payload) {
 // Called by the Android app on the back button. Return true when handled.
 window.pocketBack = function () {
   if (sheetKind) { closeSheet(); return true; }
-  if (!$('#viewer').classList.contains('hidden')) { closeViewer(); return true; }
+  if (viewerShown()) { const t = activeTab(); if (t && t.showingDiff) toggleDiff(t); else closeViewer(); return true; }
   if (!isWide() && document.body.classList.contains('files-open')) { openFiles(false); return true; }
   if (!isWide() && document.body.classList.contains('drawer-open')) { openDrawer(false); return true; }
   return false;
@@ -1397,8 +1708,12 @@ window.addEventListener('resize', placeSheet);
 //   Ctrl+B  sessions, Ctrl+E  files
 //   Y / N   allow / deny the oldest open approval (not while typing)
 document.addEventListener('keydown', (e) => {
-  if (e.isComposing) return;
-  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+  if (e.isComposing || e.defaultPrevented) return;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's' && viewerShown()) {
+    const t = activeTab(); if (t && t.ed) { e.preventDefault(); if (t.dirty) saveTab(t); return; }
+  }
+  const ae = document.activeElement;
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ae?.tagName || '') || Boolean(ae?.isContentEditable);
   if (e.key === 'Escape') {
     if (sheetKind) { e.preventDefault(); closeSheet(); return; }
     if (!$('#viewer').classList.contains('hidden')) { e.preventDefault(); closeViewer(); return; }
@@ -1433,10 +1748,18 @@ $('#upload').onchange = (e) => { uploadFiles([...e.target.files]); e.target.valu
 $('#btn-search').onclick = search;
 $('#search-q').addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
 $('#btn-close').onclick = closeViewer;
-$('#btn-edit').onclick = startEdit;
-$('#btn-open').onclick = () => { const p = state.viewerFile?.path; if (p) openExternal(p); };
-$('#btn-save').onclick = saveEdit;
-$('#btn-attach').onclick = () => { const p = state.viewerFile?.path; if (!closeViewer()) return; if (p) insertText(p + ' '); };
+$('#btn-edit').onclick = toggleEdit;
+$('#btn-open').onclick = () => { const t = activeTab(); if (t) openExternal(t.path); };
+$('#btn-save').onclick = () => saveTab(activeTab());
+$('#btn-attach').onclick = () => { const t = activeTab(); if (t) insertText(t.path + ' '); };
+const withEd = (fn) => () => { const t = activeTab(); if (t && t.ed) { if (t.showingDiff) toggleDiff(t); fn(t); renderBar(); } };
+$('#btn-undo').onclick = withEd((t) => t.ed.undo());
+$('#btn-redo').onclick = withEd((t) => t.ed.redo());
+$('#btn-find').onclick = withEd((t) => t.ed.toggleSearch());
+$('#btn-goto').onclick = withEd((t) => t.ed.gotoLine());
+$('#btn-wrap').onclick = withEd((t) => { t.wrap = !t.wrap; t.ed.setWrap(t.wrap); store('pocketEditorWrap', t.wrap ? '1' : '0'); });
+$('#btn-diff').onclick = () => toggleDiff(activeTab());
+$('#btn-tabs').onclick = () => { if (!state.tabs.length) return; showViewer(); activateTab(activeTab() || state.tabs[state.tabs.length - 1]); };
 
 renderChips();
 renderKeepOn();

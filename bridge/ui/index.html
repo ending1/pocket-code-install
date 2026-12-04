@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark">
+<meta name="style-nonce" content="%STYLE_NONCE%">
 <title>Pocket Claude Code</title>
 <link rel="stylesheet" href="/ui/app.css">
 </head>
@@ -93,6 +94,7 @@
     <section id="view-files">
       <div class="pane-head">
         <span class="pane-title">파일</span>
+        <button id="btn-tabs" class="btn small hidden" title="열어 둔 파일로 돌아가기">열린 파일</button>
         <button id="btn-files-close" class="icon-btn narrow-only" title="닫기">✕</button>
       </div>
       <div class="toolbar">
@@ -111,18 +113,28 @@
       <div id="file-list"></div>
     </section>
 
-    <!-- file viewer / editor: covers the file panel -->
+    <!-- file viewer / editor (tabs): covers the file panel -->
     <div id="viewer" class="hidden">
       <div class="overlay-head">
-        <span id="viewer-title"></span>
-        <div>
-          <button id="btn-open" class="btn small">앱으로 열기</button>
-          <button id="btn-attach" class="btn small primary">대화에 첨부</button>
-          <button id="btn-edit" class="btn small">편집</button>
-          <button id="btn-save" class="btn small primary hidden">저장</button>
-          <button id="btn-close" class="btn small">닫기</button>
-        </div>
+        <button id="btn-close" class="icon-btn" title="파일 목록으로 (Esc)">←</button>
+        <div id="tab-bar" role="tablist"></div>
       </div>
+      <div class="viewer-sub">
+        <span id="viewer-title"></span>
+        <button id="btn-attach" class="btn small" title="이 파일 경로를 입력창에 넣기">첨부</button>
+        <button id="btn-open" class="btn small">앱으로 열기</button>
+      </div>
+      <div id="ed-bar" class="hidden">
+        <button id="btn-edit" class="btn small">편집</button>
+        <button id="btn-save" class="btn small primary" disabled>저장</button>
+        <button id="btn-undo" class="icon-btn" title="되돌리기 (Ctrl+Z)">↶</button>
+        <button id="btn-redo" class="icon-btn" title="다시 하기 (Ctrl+Y)">↷</button>
+        <button id="btn-find" class="icon-btn" title="찾기·바꾸기 (Ctrl+F)">⌕</button>
+        <button id="btn-goto" class="icon-btn" title="줄 이동 (Ctrl+Alt+G)">#</button>
+        <button id="btn-wrap" class="icon-btn" title="자동 줄바꿈">↵</button>
+        <button id="btn-diff" class="btn small" title="바뀐 내용 보기">비교</button>
+      </div>
+      <div id="ed-note" class="hidden"></div>
       <div id="viewer-body"></div>
     </div>
   </aside>

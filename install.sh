@@ -228,7 +228,7 @@ fi
 # ---- 5. bridge
 step 4/6 "Pocket 브리지 설치"
 rm -rf "$WORK/pb"; mkdir -p "$WORK/pb/ui" "$WORK/pb/claude-env"
-for f in server.js pocket-bridge.sh ui/index.html ui/app.css ui/app.js claude-env/CLAUDE.md; do
+for f in server.js pocket-bridge.sh ui/index.html ui/app.css ui/app.js ui/cm.js claude-env/CLAUDE.md; do
   curl -fsSL --retry 3 -o "$WORK/pb/$f" "$BASE/bridge/$f" >>"$LOG" 2>&1 || fail "브리지 파일 내려받기 ($f)"
 done
 ok "브리지 파일 내려받음"

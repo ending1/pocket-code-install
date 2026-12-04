@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.9.1';
+const VERSION = '0.10.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -121,7 +121,7 @@ function inRoots(real) {
 }
 
 class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  constructor(status, message, extra) { super(message); this.status = status; this.extra = extra; }
 }
 
 // Resolve a client path to a real path inside a root. For paths that do not
@@ -775,7 +775,37 @@ async function fsRead(res, p, raw) {
   if (st.size > CONFIG.maxReadBytes) return sendJson(res, 413, { error: 'file too large for text view', size: st.size });
   const buf = await fsp.readFile(real);
   if (buf.subarray(0, 8192).includes(0)) return sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, binary: true });
-  sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, binary: false, content: buf.toString('utf8') });
+  sendJson(res, 200, { path: real, size: st.size, mtime: st.mtimeMs, hash: contentHash(buf), binary: false, content: buf.toString('utf8') });
+}
+
+// Cheap "did it change?" check for files open in the editor.
+async function fsStat(p) {
+  const real = await safePath(p, { mustExist: false });
+  let st;
+  try { st = await fsp.stat(real); } catch (e) { if (e.code === 'ENOENT') return { path: real, exists: false }; throw e; }
+  return { path: real, exists: true, file: st.isFile(), size: st.size, mtime: st.mtimeMs };
+}
+
+// Short content fingerprint: the editor sends it back on save, so a change that
+// kept the same mtime (same-second writes, restored files) is still caught.
+function contentHash(buf) { return crypto.createHash('sha256').update(buf).digest('hex').slice(0, 32); }
+// Same hash, read in pieces: a file may have grown past the read limit since.
+function fileHash(real) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    fs.createReadStream(real).on('error', reject).on('data', (d) => h.update(d)).on('end', () => resolve(h.digest('hex').slice(0, 32)));
+  });
+}
+
+// What a 409 carries back: the file as it is now, so the app can show the difference.
+async function conflictInfo(real, st) {
+  const info = { conflict: true, mtime: st.mtimeMs, size: st.size };
+  if (st.size <= CONFIG.maxReadBytes) {
+    const buf = await fsp.readFile(real);
+    info.hash = contentHash(buf);
+    if (!buf.subarray(0, 8192).includes(0)) info.content = buf.toString('utf8');
+  } else info.hash = await fileHash(real);
+  return info;
 }
 
 // Write via temp file + rename. Keeps the old file's mode (e.g. +x) and never
@@ -801,13 +831,20 @@ async function fsWrite(body) {
   let st = null;
   try { st = await fsp.stat(real); } catch { /* new file */ }
   if (st && !st.isFile()) throw new HttpError(400, 'not a file');
-  if (body.expectedMtime != null && st && Math.abs(st.mtimeMs - body.expectedMtime) > 1) {
-    throw new HttpError(409, 'file changed on disk since it was read');
+  if (body.expectedHash != null && typeof body.expectedHash !== 'string') throw new HttpError(400, 'expectedHash must be a string');
+  if (st && (body.expectedMtime != null || body.expectedHash)) {
+    // With a hash the content decides (a bare touch is not a conflict); without one, the mtime.
+    const changed = body.expectedHash
+      ? (await fileHash(real)) !== body.expectedHash
+      : Math.abs(st.mtimeMs - body.expectedMtime) > 1;
+    if (changed) throw new HttpError(409, 'file changed on disk since it was read', await conflictInfo(real, st));
   }
+  if (!st && body.expectedHash) throw new HttpError(409, 'file was deleted since it was read', { conflict: true, deleted: true });
   if (!st && body.createOnly === false) throw new HttpError(404, 'file does not exist');
+  if (st && body.createOnly === true) throw new HttpError(409, 'file exists', await conflictInfo(real, st));
   await atomicWrite(real, body.content);
   const after = await fsp.stat(real);
-  return { path: real, size: after.size, mtime: after.mtimeMs };
+  return { path: real, size: after.size, mtime: after.mtimeMs, hash: contentHash(Buffer.from(body.content, 'utf8')) };
 }
 
 async function fsUpload(req, p, overwrite) {
@@ -1025,9 +1062,17 @@ async function serveUi(res, rel) {
   if (!file.startsWith(UI_DIR + path.sep) || !type) return sendJson(res, 404, { error: 'not found' });
   let buf;
   try { buf = await fsp.readFile(file); } catch { return sendJson(res, 404, { error: 'not found' }); }
+  let csp = UI_CSP;
+  if (type.startsWith('text/html')) {
+    // The editor (CodeMirror) adds its styles in <style> elements; a fresh nonce per
+    // page load lets exactly those through without allowing inline styles in general.
+    const nonce = crypto.randomBytes(16).toString('base64');
+    buf = Buffer.from(buf.toString('utf8').replace('%STYLE_NONCE%', nonce));
+    csp = csp.replace("style-src 'self'", `style-src 'self' 'nonce-${nonce}'`);
+  }
   res.writeHead(200, {
     'Content-Type': type, 'Content-Length': buf.length, 'Cache-Control': 'no-cache',
-    'Content-Security-Policy': UI_CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': csp, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer',
   });
   res.end(buf);
 }
@@ -1154,6 +1199,7 @@ async function handle(req, res) {
       case 'GET roots': return sendJson(res, 200, { roots: ROOTS });
       case 'GET list': return sendJson(res, 200, await fsList(p || CONFIG.defaultCwd));
       case 'GET read': return fsRead(res, p, url.searchParams.get('raw') === '1');
+      case 'GET stat': return sendJson(res, 200, await fsStat(p));
       case 'PUT write': return sendJson(res, 200, await fsWrite(await readJson(req)));
       case 'POST upload': return sendJson(res, 201, await fsUpload(req, p, url.searchParams.get('overwrite') === '1'));
       case 'POST mkdir': return sendJson(res, 201, await fsMkdir((await readJson(req)).path));
@@ -1175,7 +1221,7 @@ const server = http.createServer((req, res) => {
   handle(req, res).catch((e) => {
     const status = e instanceof HttpError ? e.status : (e.code === 'ENOENT' ? 404 : e.code === 'EACCES' ? 403 : e.code === 'EEXIST' ? 409 : 500);
     if (status === 500) log('error', req.method, req.url.split('?')[0], e.stack || e);
-    if (!res.headersSent) sendJson(res, status, { error: e.message });
+    if (!res.headersSent) sendJson(res, status, { ...(e.extra || {}), error: e.message });
     else res.end();
   });
 });
