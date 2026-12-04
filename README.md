@@ -1,12 +1,13 @@
-# Pocket Claude Code 설치
+# Pocket Code 설치
 
 안드로이드 휴대폰에서 Claude Code를 앱으로 쓰기 위한 설치 파일입니다.
-(Termux 안의 Ubuntu에서 Claude Code가 돌고, Pocket Claude Code 앱이 화면을 보여 줍니다.)
+(Termux 안의 Ubuntu에서 Claude Code가 돌고, Pocket Code 앱이 화면을 보여 줍니다.)
+Anthropic과 관계없는 비공식 개인 프로젝트입니다.
 
 ## 가장 쉬운 방법: 앱부터 설치
 
-1. 휴대폰 브라우저로 이 페이지를 열고 [`PocketClaude.apk`](PocketClaude.apk) → Download 를 눌러 설치합니다.
-2. Pocket Claude Code 앱을 열면 **설치 도우미**가 나옵니다.
+1. 휴대폰 브라우저로 이 페이지를 열고 [`PocketCode.apk`](PocketCode.apk) → Download 를 눌러 설치합니다.
+2. Pocket Code 앱을 열면 **설치 도우미**가 나옵니다.
    - [Termux 내려받아 설치] → 앱이 Termux를 받아 검사한 뒤 설치합니다.
    - [설치 명령 복사하고 Termux 열기] → Termux 화면을 길게 눌러 붙여넣기, Enter.
 3. 설치가 끝나면 앱이 자동으로 연결됩니다. Java/Python은 나중에 앱의 **세션 → 개발 도구 관리**에서 추가할 수 있습니다.
@@ -22,7 +23,7 @@ Play 스토어 버전은 오래되어 동작하지 않습니다. 아래에서 �
 (이 페이지를 휴대폰 브라우저로 열고 오른쪽 복사 버튼을 누르면 편합니다. Termux 화면을 길게 누르면 붙여넣기가 나옵니다.)
 
 ```
-curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main/install.sh | bash
 ```
 
 설치 중에 묻는 것:
@@ -33,9 +34,9 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/
   - `4` Python 3
   - `0` 없음
 - 휴대폰 저장공간 사용 허용 → 권한 창에서 [허용]
-- Pocket Claude Code 앱 설치 → 설치 화면에서 [설치]
+- Pocket Code 앱 설치 → 설치 화면에서 [설치]
 
-**3. Pocket Claude Code 앱 열기**
+**3. Pocket Code 앱 열기**
 처음 열 때 "Termux 명령 실행" 권한을 묻습니다. [허용]을 누르세요.
 로그인되어 있지 않으면 "Claude 계정" 화면이 바로 나옵니다. [Claude 구독으로 로그인] → [브라우저 열기]로 로그인하고, 브라우저에 나온 코드를 복사해 앱에 붙여 넣으면 끝입니다. 나중에는 왼쪽 메뉴 아래 "Claude 계정"에서 확인하거나 다시 로그인할 수 있습니다.
 
@@ -55,7 +56,7 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-claude-install/main/
 |---|---|
 | `install.sh` | 설치 스크립트 |
 | `bridge/` | 휴대폰 안에서 Claude Code와 앱을 이어 주는 서버(Node.js)와 화면 |
-| `PocketClaude.apk` | 안드로이드 앱 |
+| `PocketCode.apk` | 안드로이드 앱 |
 
 ## 라이선스
 

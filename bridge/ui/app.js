@@ -1,4 +1,4 @@
-// Pocket Claude Code web UI. Served by pocket-bridge from the same origin; works in the
+// Pocket Code web UI. Served by pocket-bridge from the same origin; works in the
 // Android WebView (token comes from window.PocketNative) and in a phone browser
 // (token pasted once, kept in localStorage).
 'use strict';
