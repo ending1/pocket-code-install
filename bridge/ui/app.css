@@ -357,3 +357,14 @@ body.wide .sym-row:hover { background: var(--panel2); }
 #term-line { display: flex; gap: 6px; padding: 5px 6px calc(6px + env(safe-area-inset-bottom)); background: var(--panel); flex: none; }
 #term-input { flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--code); padding: 7px 10px;
   font-family: var(--mono); font-size: 14px; }
+
+/* Short screens (phone in landscape): the menu rows at the bottom would take all the
+   height and leave the session list none. Let the whole drawer scroll instead. */
+@media (max-height: 560px) {
+  #drawer { overflow-y: auto; }
+  #drawer > * { flex-shrink: 0; }
+  .drawer-scroll { flex: none; overflow: visible; min-height: 120px; }
+  .drawer-head { padding-top: 8px; }
+  .new-btn { margin-top: 4px; padding: 8px 14px; }
+  .foot-row { padding: 7px 10px; }
+}
