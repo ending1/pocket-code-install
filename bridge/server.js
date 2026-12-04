@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.12.0';
+const VERSION = '0.13.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -35,7 +35,10 @@ const CONFIG = {
   stateDir: process.env.POCKET_STATE_DIR || path.join(os.homedir(), '.pocket-bridge'),
   maxReadBytes: 2 * 1024 * 1024,
   maxJsonBytes: 4 * 1024 * 1024,
+  maxMessageBytes: 32 * 1024 * 1024, // a message with photos (base64)
   maxUploadBytes: 25 * 1024 * 1024,
+  // Shared files and chat attachments land here (the Android app uses /root/pocket-inbox).
+  inbox: process.env.POCKET_INBOX || path.join(os.homedir(), 'pocket-inbox'),
   maxEvents: 3000,
   maxEventBytes: 8 * 1024 * 1024, // replay buffer per session
   maxClientBacklog: 4 * 1024 * 1024, // drop an SSE client that falls this far behind
@@ -165,8 +168,37 @@ function readBody(req, limit) {
   });
 }
 
-async function readJson(req) {
-  const buf = await readBody(req, CONFIG.maxJsonBytes);
+// Photos attached to a chat message: [{ mediaType, data (base64) }]. The type must
+// match the bytes, or the API rejects the whole turn.
+const IMAGE_MAX_COUNT = 8;
+const IMAGE_MAX_B64 = 5 * 1024 * 1024; // the API's per-image limit
+const IMAGE_MAX_TOTAL_B64 = 20 * 1024 * 1024; // per message; keeps memory use sane on a phone
+const IMAGE_MAGIC = {
+  'image/jpeg': (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff,
+  'image/png': (b) => b.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+  'image/gif': (b) => b.slice(0, 4).toString('latin1') === 'GIF8',
+  'image/webp': (b) => b.slice(0, 4).toString('latin1') === 'RIFF' && b.slice(8, 12).toString('latin1') === 'WEBP',
+};
+function checkImages(images) {
+  if (images == null) return [];
+  if (!Array.isArray(images)) throw new HttpError(400, 'images must be an array');
+  if (images.length > IMAGE_MAX_COUNT) throw new HttpError(400, `at most ${IMAGE_MAX_COUNT} images`);
+  const total = images.reduce((n, img) => n + (img && typeof img.data === 'string' ? img.data.length : 0), 0);
+  if (total > IMAGE_MAX_TOTAL_B64) throw new HttpError(413, 'images too large in total');
+  return images.map((img, n) => {
+    const mediaType = img && img.mediaType;
+    const data = img && img.data;
+    if (!IMAGE_MAGIC[mediaType]) throw new HttpError(400, `image ${n + 1}: unsupported type`);
+    if (typeof data !== 'string' || !data.length || data.length > IMAGE_MAX_B64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+      throw new HttpError(data && data.length > IMAGE_MAX_B64 ? 413 : 400, `image ${n + 1}: bad or too large data`);
+    }
+    if (!IMAGE_MAGIC[mediaType](Buffer.from(data.slice(0, 24), 'base64'))) throw new HttpError(400, `image ${n + 1}: data is not ${mediaType}`);
+    return { mediaType, data };
+  });
+}
+
+async function readJson(req, limit = CONFIG.maxJsonBytes) {
+  const buf = await readBody(req, limit);
   if (!buf.length) return {};
   try { return JSON.parse(buf.toString('utf8')); } catch { throw new HttpError(400, 'invalid JSON'); }
 }
@@ -397,13 +429,24 @@ class Session {
     this.push({ kind: 'claude', data: m });
   }
 
-  sendUser(text) {
-    if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'text required');
-    this.write({ type: 'user', message: { role: 'user', content: text } });
-    if (!this.title) this.title = text.slice(0, 120);
+  sendUser(text, images, attachId) {
+    if (text == null) text = '';
+    if (typeof text !== 'string') throw new HttpError(400, 'text must be a string');
+    const imgs = checkImages(images);
+    if (!text.trim() && !imgs.length) throw new HttpError(400, 'text required');
+    // Images first, then the request: that is the order the API docs recommend.
+    const content = imgs.length
+      ? [...imgs.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
+        ...(text.trim() ? [{ type: 'text', text }] : [])]
+      : text;
+    this.write({ type: 'user', message: { role: 'user', content } });
+    if (!this.title) this.title = text.trim() ? text.slice(0, 120) : `사진 ${imgs.length}장`;
     this.status = 'busy';
     this.lastActivity = Date.now();
-    this.push({ kind: 'user_sent', text });
+    const ev = { kind: 'user_sent', text };
+    if (imgs.length) ev.images = imgs.length;
+    if (typeof attachId === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(attachId)) ev.attachId = attachId;
+    this.push(ev);
   }
 
   answer(requestId, { behavior, message, updatedInput }) {
@@ -637,7 +680,11 @@ async function firstUserText(file) {
         const c = m.message.content;
         const t = typeof c === 'string' ? c : (Array.isArray(c) ? (c.find((x) => x.type === 'text') || {}).text : '');
         if (t) return t.slice(0, 200);
-      } catch { /* partial line */ }
+      } catch {
+        // A first message with photos is one line far longer than this read; its text
+        // comes after the image data, so show a marker instead of nothing.
+        if (line.startsWith('{') && /"type":"user"/.test(line) && /"type":"image"/.test(line)) return '[사진]';
+      }
     }
   } catch { /* unreadable */ } finally { if (fh) await fh.close(); }
   return '';
@@ -1314,7 +1361,7 @@ async function handle(req, res) {
   // --- info
   if (method === 'GET' && url.pathname === '/api/info') {
     return sendJson(res, 200, {
-      version: VERSION, claude: CLAUDE_VERSION, roots: ROOTS, defaultCwd: CONFIG.defaultCwd,
+      version: VERSION, claude: CLAUDE_VERSION, roots: ROOTS, defaultCwd: CONFIG.defaultCwd, inbox: CONFIG.inbox,
       permissionMode: CONFIG.permissionMode, idleMinutes: CONFIG.idleMinutes, node: process.version,
     });
   }
@@ -1367,7 +1414,11 @@ async function handle(req, res) {
     if (parts[3] === 'history' && method === 'GET') return sendJson(res, 200, s.history || { found: false, total: 0, items: [] });
     if (parts[3] === 'settings' && parts.length === 4 && method === 'POST') return sendJson(res, 200, await s.applySettings(await readJson(req)));
     if (parts[3] === 'mcp' && parts.length === 4 && method === 'POST') return sendJson(res, 200, await s.mcpAction(await readJson(req)));
-    if (parts[3] === 'messages' && method === 'POST') { s.sendUser((await readJson(req)).text); return sendJson(res, 202, { ok: true, seq: s.seq }); }
+    if (parts[3] === 'messages' && method === 'POST') {
+      const b = await readJson(req, CONFIG.maxMessageBytes);
+      s.sendUser(b.text, b.images, b.attachId);
+      return sendJson(res, 202, { ok: true, seq: s.seq });
+    }
     if (parts[3] === 'permissions' && parts[4] && method === 'POST') { s.answer(parts[4], await readJson(req)); return sendJson(res, 200, { ok: true }); }
     if (parts[3] === 'interrupt' && method === 'POST') { s.interrupt(); return sendJson(res, 202, { ok: true }); }
     if (parts[3] === 'procs' && parts.length === 4 && method === 'GET') return sendJson(res, 200, { procs: sessionProcs(s) });
@@ -1482,6 +1533,7 @@ process.on('SIGINT', shutdown);
 
 initRoots().then(() => {
   if (!ROOTS.length) { log('no usable roots in', CONFIG.roots.join(':')); process.exit(1); }
+  try { fs.mkdirSync(CONFIG.inbox, { recursive: true }); } catch (e) { log('inbox:', e.message); }
   server.listen(CONFIG.port, CONFIG.host, () => {
     log(`pocket-bridge ${VERSION} listening on http://${CONFIG.host}:${CONFIG.port}`);
     log('roots:', ROOTS.join(', '), '| token file:', TOKEN_FILE);

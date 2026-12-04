@@ -78,8 +78,10 @@
     </div>
     <div id="composer">
       <div class="composer-box">
+        <div id="attach-tray" class="hidden"></div>
         <textarea id="input" rows="1" placeholder="Claude에게 요청…" autocomplete="off"></textarea>
         <div class="composer-bar">
+          <button id="btn-add" class="add-btn" title="사진·파일 첨부">＋</button>
           <button id="chip-mode" class="chip" title="권한 모드"></button>
           <span class="grow"></span>
           <button id="chip-model" class="chip" title="모델과 노력"></button>
@@ -87,6 +89,9 @@
           <button id="btn-send" class="send" title="보내기">↑</button>
         </div>
       </div>
+      <input id="att-camera" type="file" accept="image/*" capture="environment" hidden>
+      <input id="att-photo" type="file" accept="image/*" multiple hidden>
+      <input id="att-file" type="file" multiple hidden>
     </div>
   </section>
   <div id="split-right" class="splitter" data-var="--right-w" data-side="right"></div>

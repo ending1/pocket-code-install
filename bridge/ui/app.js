@@ -408,11 +408,13 @@ function onEvent(e) {
     case 'settings':
       state.cur = { model: e.model, resolvedModel: e.resolvedModel, effort: e.effort, permissionMode: e.permissionMode };
       renderChips(); break;
-    case 'user_sent':
-      log().append(h('div', { class: 'msg user' }, e.text));
-      if (!state.title) { state.title = e.text; $('#session-label').textContent = e.text; }
+    case 'user_sent': {
+      log().append(userBubble(e.text, e));
+      const t = e.text || (e.images ? `사진 ${e.images}장` : '');
+      if (!state.title && t) { state.title = t; $('#session-label').textContent = t; }
       setStatus('busy', e.ts); state.busySince = e.ts; // a new turn starts the clock again
       scrollDown(true); break;
+    }
     case 'permission_request': addPermCard(e); tick(); break;
     case 'permission_resolved': resolvePerm(e); tick(); break;
     case 'interrupt_sent': sys('중지 요청함'); break;
@@ -524,7 +526,7 @@ async function renderHistory(id) {
   if (!hist.found || !hist.items.length) { sys('이전 대화 기록이 없습니다'); return; }
   if (hist.total > hist.items.length) sys(`앞의 ${hist.total - hist.items.length}개 항목은 생략했습니다`);
   for (const it of hist.items) {
-    if (it.t === 'user') log().append(h('div', { class: 'msg user' }, it.text));
+    if (it.t === 'user') log().append(userBubble(it.text));
     else if (it.t === 'text') log().append(h('div', { class: 'msg assistant' }, renderMarkdown(it.text)));
     else if (it.t === 'tool_use') addToolCard({ id: it.id, name: it.name, input: it.input }, it.ts);
     else if (it.t === 'tool_result') addToolResult({ tool_use_id: it.toolUseId, content: it.text, is_error: it.isError }, it.ts);
@@ -576,16 +578,174 @@ async function openStream(id) {
 let sending = false;
 async function send() {
   const input = $('#input');
-  const text = input.value.trim();
-  if (!text || sending) return;
+  let text = input.value.trim();
+  if ((!text && !attach.items.length) || sending) return;
+  if (attach.busy) { toast('사진을 준비하는 중입니다. 잠시 후 다시 보내 주세요.'); return; }
   sending = true; $('#btn-send').disabled = true;
   try {
     if (!state.sessionId) await newSession(state.newCwd || currentCwd());
     else if (state.status === 'exited') await resumeSession(state.sessionId, true);
-    await api('POST', `/api/sessions/${state.sessionId}/messages`, { text });
+    const items = attach.items.slice();
+    const files = items.filter((a) => a.kind === 'file');
+    for (const a of files) if (!a.path) a.path = await uploadAttachment(a); // kept on the item, so a retry does not upload twice
+    if (files.length) text = (text ? text + '\n\n' : '') + '첨부 파일:\n' + files.map((a) => a.path).join('\n');
+    const images = items.filter((a) => a.kind === 'image');
+    const body = { text };
+    if (images.length) {
+      body.images = images.map((a) => ({ mediaType: a.mediaType, data: a.data }));
+      body.attachId = 'a' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+      rememberThumbs(body.attachId, images.map((a) => a.url));
+    }
+    try { await api('POST', `/api/sessions/${state.sessionId}/messages`, body); }
+    catch (e) { if (body.attachId) sentThumbs.delete(body.attachId); throw e; }
     input.value = ''; autosize();
+    // Only what was sent: anything added meanwhile stays. Sent photos' URLs now belong to the bubble.
+    attach.items = attach.items.filter((a) => !items.includes(a));
+    renderAttach();
   } catch (e) { toast('전송 실패: ' + e.message); }
   finally { sending = false; $('#btn-send').disabled = false; }
+}
+
+// ------------------------------------------------------------------ attachments
+// The + button: camera, photos, files (and paste / drop on wide screens). Photos are
+// shrunk here and go with the message as image blocks, so Claude sees them at once.
+// Other files are uploaded to the inbox folder and their paths added to the message.
+
+const ATT_MAX_IMAGES = 8;
+// Long side. Enough to read code off a monitor photo, and within the API's 2000 px
+// limit for requests that carry many images (the whole conversation is resent each turn).
+const ATT_MAX_EDGE = 2000;
+const ATT_MAX_TOTAL_B64 = 20 * 1024 * 1024; // per message, as the bridge allows
+const ATT_KEEP_BYTES = 1536 * 1024; // PNG/GIF/WebP this small and this size are sent unchanged
+const ATT_MAX_FILE = 25 * 1024 * 1024; // the bridge's upload limit
+const ATT_KEEP_TYPES = ['image/png', 'image/gif', 'image/webp'];
+const attach = { items: [], busy: 0 };
+const sentThumbs = new Map(); // attachId -> object URLs, for the sent message bubble
+
+function rememberThumbs(id, urls) {
+  sentThumbs.set(id, urls);
+  while (sentThumbs.size > 40) {
+    const [old, list] = sentThumbs.entries().next().value;
+    list.forEach((u) => URL.revokeObjectURL(u)); sentThumbs.delete(old);
+  }
+}
+
+function blobToB64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(blob);
+  });
+}
+
+// A photo ready to send, or null when the WebView cannot decode it (HEIC, say).
+// Drawn through an <img>, which knows the size before decoding the pixels and
+// applies the camera's EXIF rotation.
+async function prepareImage(file) {
+  const src = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = src;
+    try { await img.decode(); } catch { return null; }
+    const w = img.naturalWidth; const hh = img.naturalHeight;
+    if (!w || !hh) return null;
+    const scale = Math.min(1, ATT_MAX_EDGE / Math.max(w, hh));
+    let blob = file; let mediaType = file.type;
+    // JPEGs are always redrawn: the redraw bakes in the camera's rotation.
+    if (scale < 1 || file.size > ATT_KEEP_BYTES || !ATT_KEEP_TYPES.includes(file.type)) {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w * scale)); c.height = Math.max(1, Math.round(hh * scale));
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height); // transparent PNG -> white, not black
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', 0.88));
+      mediaType = 'image/jpeg';
+      c.width = c.height = 0; // free the canvas memory now
+      if (!blob) return null;
+    }
+    const data = await blobToB64(blob);
+    if (data.length > 5 * 1024 * 1024) return null;
+    return { kind: 'image', name: file.name || '사진', mediaType, data, size: blob.size, url: URL.createObjectURL(blob) };
+  } finally { URL.revokeObjectURL(src); }
+}
+
+async function addAttachments(files) {
+  files = [...files];
+  if (!files.length) return;
+  attach.busy++; renderAttach();
+  try {
+    for (const f of files) {
+      const isImage = /^image\//.test(f.type) && f.type !== 'image/svg+xml';
+      if (isImage && attach.items.filter((a) => a.kind === 'image').length < ATT_MAX_IMAGES) {
+        const img = await prepareImage(f);
+        const total = attach.items.reduce((n, a) => n + (a.data ? a.data.length : 0), 0);
+        if (img && total + img.data.length > ATT_MAX_TOTAL_B64) {
+          URL.revokeObjectURL(img.url);
+          toast('사진이 너무 많습니다. 나눠서 보내 주세요.'); continue;
+        }
+        if (img) { attach.items.push(img); renderAttach(); continue; }
+      } else if (isImage) {
+        toast(`사진은 한 번에 ${ATT_MAX_IMAGES}장까지 보낼 수 있습니다. 나머지는 파일로 올립니다.`);
+      }
+      if (f.size > ATT_MAX_FILE) { toast(`${f.name}: 25MB가 넘어 첨부할 수 없습니다`); continue; }
+      attach.items.push({ kind: 'file', name: f.name || 'file', size: f.size, file: f });
+      renderAttach();
+    }
+  } catch (e) { toast('첨부 실패: ' + e.message); }
+  finally { attach.busy--; renderAttach(); }
+}
+
+function removeAttachment(item) {
+  if (sending) { toast('보내는 중에는 뺄 수 없습니다'); return; }
+  attach.items = attach.items.filter((a) => a !== item);
+  if (item.url) URL.revokeObjectURL(item.url);
+  renderAttach();
+}
+
+function renderAttach() {
+  const tray = $('#attach-tray');
+  const kids = attach.items.map((a) => a.kind === 'image'
+    ? h('div', { class: 'att-thumb', title: a.name },
+      h('img', { src: a.url, alt: a.name }),
+      h('button', { class: 'att-x', title: '빼기', onclick: () => removeAttachment(a) }, '✕'))
+    : h('div', { class: 'att-file', title: a.path || a.name },
+      h('span', { class: 'att-icon' }, '📄'),
+      h('span', { class: 'att-name' }, a.name), h('span', { class: 'muted' }, fmtSize(a.size)),
+      h('button', { class: 'att-x', title: '빼기', onclick: () => removeAttachment(a) }, '✕')));
+  if (attach.busy) kids.push(h('div', { class: 'att-busy' }, h('span', { class: 'spinner' }), '준비 중'));
+  tray.replaceChildren(...kids);
+  tray.classList.toggle('hidden', !kids.length);
+}
+
+async function uploadAttachment(a) {
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+  const safe = a.name.replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(-120) || 'file';
+  const inbox = (state.info && state.info.inbox) || '/root/pocket-inbox';
+  for (let n = 0; ; n++) {
+    const p = `${inbox}/${stamp}${n ? '-' + n : ''}-${safe}`;
+    try { await api('POST', '/api/fs/upload?' + q({ path: p }), a.file); return p; }
+    catch (e) { if (e.status !== 409 || n >= 20) throw new Error(a.name + ': ' + e.message); }
+  }
+}
+
+function attachSheet() {
+  const tile = (icon, label, input) => h('button', { class: 'att-tile', onclick: () => { closeSheet(); $(input).click(); } },
+    h('span', { class: 'att-tile-icon' }, icon), h('span', null, label));
+  return [
+    h('div', { class: 'sheet-title' }, '첨부', h('span', { class: 'muted' }, `사진은 ${ATT_MAX_IMAGES}장까지`)),
+    h('div', { class: 'att-tiles' }, tile('📷', '카메라', '#att-camera'), tile('🖼', '사진', '#att-photo'), tile('📄', '파일', '#att-file')),
+    h('div', { class: 'sheet-note' }, '사진은 줄여서 메시지와 함께 보내고, 다른 파일은 ' + ((state.info && state.info.inbox) || '~/pocket-inbox') + ' 에 올린 뒤 경로를 붙입니다.'),
+  ];
+}
+
+function userBubble(text, e = {}) {
+  const urls = e.attachId ? sentThumbs.get(e.attachId) : null;
+  const pics = urls ? h('div', { class: 'msg-pics' }, ...urls.map((u) => h('img', { src: u, alt: '첨부 사진' })))
+    : e.images ? h('div', { class: 'msg-pics-note' }, `📷 사진 ${e.images}장`) : null;
+  return h('div', { class: 'msg user' }, pics, text || null);
 }
 
 function autosize() { const i = $('#input'); i.style.height = 'auto'; i.style.height = Math.min(i.scrollHeight, window.innerHeight * 0.4) + 'px'; }
@@ -766,6 +926,7 @@ function renderSheet() {
   else if (sheetKind === 'outline') el.replaceChildren(...outlineSheet());
   else if (sheetKind === 'edmore') el.replaceChildren(...edMoreSheet());
   else if (sheetKind === 'hits') el.replaceChildren(...hitsSheet());
+  else if (sheetKind === 'attach') el.replaceChildren(...attachSheet());
 }
 
 let showMoreModels = false;
@@ -2368,6 +2529,20 @@ $('#btn-keepon').onclick = () => {
 
 $('#btn-token').onclick = () => { store('pocketToken', $('#token-input').value.trim()); $('#token-dlg').classList.add('hidden'); start(); };
 $('#btn-send').onclick = send;
+$('#btn-add').onclick = (e) => openSheet('attach', e.currentTarget);
+for (const id of ['#att-camera', '#att-photo', '#att-file']) {
+  $(id).onchange = (e) => { addAttachments(e.target.files); e.target.value = ''; };
+}
+// Paste a screenshot, or drop files on the message box (DeX, a PC browser).
+$('#input').addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); addAttachments(files); }
+});
+$('#composer').addEventListener('dragover', (e) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); });
+$('#composer').addEventListener('drop', (e) => {
+  if (!e.dataTransfer?.files?.length) return;
+  e.preventDefault(); addAttachments(e.dataTransfer.files);
+});
 $('#input').addEventListener('input', autosize);
 // Ctrl+Enter always sends. On wide screens (physical keyboard, e.g. DeX) plain Enter
 // sends and Shift+Enter adds a line; on the phone Enter stays a new line.

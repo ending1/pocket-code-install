@@ -44,6 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main/in
 
 - **중간에 멈췄어요** → 같은 명령을 다시 실행하면 이어서 설치됩니다. 기록은 Termux의 `~/pocket-install.log`에 있습니다.
 - **도구를 나중에 추가하고 싶어요** → 같은 명령을 다시 실행하고 원하는 번호를 고르세요.
+- **사진이나 파일을 보내고 싶어요** → 입력창 왼쪽 **＋** → 카메라 / 사진 / 파일. 사진은 줄여서 메시지와 함께 보내고(한 번에 8장까지), 다른 파일은 `~/pocket-inbox`에 올린 뒤 경로를 붙입니다.
 - **브리지를 끄고 켜고 싶어요** → Termux에서 `pocket-bridge stop` / `pocket-bridge start` / `pocket-bridge status`
 - **필요한 공간** → 기본 약 1.5GB, Java를 추가하면 약 0.5GB 더 필요합니다.
 - **JDK 바꾸기** → Ubuntu 안에서 `jdk`(목록), `jdk 8` / `jdk 21`(전환). `mvn`, `ant`도 바뀐 JDK로 실행됩니다.

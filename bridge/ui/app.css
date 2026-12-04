@@ -368,3 +368,29 @@ body.wide .sym-row:hover { background: var(--panel2); }
   .new-btn { margin-top: 4px; padding: 8px 14px; }
   .foot-row { padding: 7px 10px; }
 }
+
+/* ---------- attachments (+ button, tray above the message box, sent photos) */
+.add-btn { flex: none; width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--line); background: none;
+  color: var(--text); font-size: 17px; line-height: 1; display: grid; place-items: center; padding: 0; }
+.add-btn:active { background: var(--panel3); }
+#attach-tray { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 8px; }
+.att-thumb { position: relative; flex: none; width: 64px; height: 64px; border-radius: 10px; overflow: hidden; background: var(--panel3); }
+.att-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.att-x { position: absolute; top: 3px; right: 3px; width: 20px; height: 20px; border-radius: 50%; border: 0; padding: 0;
+  background: #000a; color: #fff; font-size: 11px; line-height: 20px; }
+.att-file { position: relative; flex: none; display: flex; align-items: center; gap: 6px; max-width: 220px; height: 64px;
+  padding: 0 30px 0 10px; border-radius: 10px; background: var(--panel3); font-size: 12.5px; }
+.att-file .att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.att-file .muted { flex: none; font-size: 11px; }
+.att-file .att-x { top: 50%; transform: translateY(-50%); right: 6px; }
+.att-busy { flex: none; display: flex; align-items: center; gap: 6px; height: 64px; padding: 0 10px; color: var(--muted); font-size: 12.5px; }
+.att-tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 0 4px 8px; }
+.att-tile { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 16px 4px; border: 0; border-radius: 14px;
+  background: var(--panel2); color: var(--text); font-size: 13.5px; }
+.att-tile:active { background: var(--panel3); }
+.att-tile-icon { font-size: 22px; line-height: 1; }
+.msg-pics { display: flex; flex-wrap: wrap; gap: 6px; margin: 2px 0 6px; }
+.msg-pics img { width: 96px; height: 96px; object-fit: cover; border-radius: 10px; display: block; }
+.msg-pics-note { color: var(--muted); font-size: 12.5px; margin-bottom: 4px; }
+.msg.user .msg-pics:last-child, .msg.user .msg-pics-note:last-child { margin-bottom: 0; }
+body.wide .att-tile:hover, body.wide .add-btn:hover { background: var(--panel3); }
