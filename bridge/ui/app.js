@@ -2085,7 +2085,7 @@ function makeXterm(T) {
   const term = new T.Terminal({
     fontFamily: 'ui-monospace, "JetBrains Mono", "D2Coding", "Noto Sans Mono CJK KR", monospace',
     fontSize: termState.fontSize, cursorBlink: true, scrollback: 5000, allowProposedApi: false,
-    theme: { background: '#1a1918', foreground: '#ecebe6', cursor: '#d97757', selectionBackground: '#d9775766' },
+    theme: { background: '#1a1918', foreground: '#ecebe6', cursor: '#34d399', selectionBackground: '#34d39955' },
   });
   const fit = new T.FitAddon();
   term.loadAddon(fit);
