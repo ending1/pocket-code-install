@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.13.0';
+const VERSION = '0.13.1';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -1364,6 +1364,15 @@ async function handle(req, res) {
       version: VERSION, claude: CLAUDE_VERSION, roots: ROOTS, defaultCwd: CONFIG.defaultCwd, inbox: CONFIG.inbox,
       permissionMode: CONFIG.permissionMode, idleMinutes: CONFIG.idleMinutes, node: process.version,
     });
+  }
+
+  // --- shutdown (pocket-bridge stop, for a bridge its pgrep cannot see: one started
+  // through adb run-as lives in another security context than the Termux app)
+  if (method === 'POST' && url.pathname === '/api/shutdown') {
+    sendJson(res, 202, { ok: true });
+    log('shutdown requested over the API');
+    setImmediate(shutdown);
+    return;
   }
 
   // --- sessions

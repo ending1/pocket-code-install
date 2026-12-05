@@ -6,7 +6,11 @@ PORT=${POCKET_PORT:-8765}
 LOG="${POCKET_LOG:-/data/data/com.termux/files/home/.pocket-bridge.log}"
 
 health() { curl -s -m 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null | grep -q pocket-bridge; }
-ours() { pgrep -f 'pocket-bridge/server.js' >/dev/null 2>&1; }
+# ctl.js (inside proot) checks with our token that the program on the port is our
+# bridge, and can ask it to quit. That covers a bridge pgrep cannot see: one started
+# through adb run-as runs in another security context than the Termux app.
+ctl() { proot-distro login ubuntu -- env POCKET_PORT="$PORT" node /root/pocket-bridge/ctl.js "$@" 2>/dev/null; }
+ours() { pgrep -f 'pocket-bridge/server.js' >/dev/null 2>&1 || [ "$(ctl check)" = ours ]; }
 
 start() {
   if health; then
@@ -26,7 +30,14 @@ start() {
 }
 
 stop() {
-  if pkill -f 'pocket-bridge/server.js'; then echo "stopped"; else echo "not running"; fi
+  if pkill -f 'pocket-bridge/server.js'; then echo "stopped"
+  elif health; then
+    case "$(ctl stop)" in
+      stopped) echo "stopped (asked it to quit)" ;;
+      other) echo "port $PORT is used by another program, not our bridge; left it alone" ;;
+      *) echo "the bridge on port $PORT did not stop; restarting the phone stops it" ;;
+    esac
+  else echo "not running"; fi
   command -v termux-wake-unlock >/dev/null 2>&1 && termux-wake-unlock >/dev/null 2>&1
   return 0
 }

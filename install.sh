@@ -228,14 +228,14 @@ fi
 # ---- 5. bridge
 step 4/6 "Pocket 브리지 설치"
 rm -rf "$WORK/pb"; mkdir -p "$WORK/pb/ui" "$WORK/pb/claude-env"
-for f in server.js pocket-bridge.sh ui/index.html ui/app.css ui/app.js ui/cm.js ui/term.js ui/xterm.css claude-env/CLAUDE.md; do
+for f in server.js ctl.js pocket-bridge.sh ui/index.html ui/app.css ui/app.js ui/cm.js ui/term.js ui/xterm.css claude-env/CLAUDE.md; do
   curl -fsSL --retry 3 -o "$WORK/pb/$f" "$BASE/bridge/$f" >>"$LOG" 2>&1 || fail "브리지 파일 내려받기 ($f)"
 done
 ok "브리지 파일 내려받음"
 proot-distro login ubuntu --bind "$WORK/pb:/mnt/pb" -- bash -c '
 set -e
 mkdir -p /root/pocket-bridge/ui /root/.claude /root/pocket-inbox
-cp /mnt/pb/server.js /root/pocket-bridge/
+cp /mnt/pb/server.js /mnt/pb/ctl.js /root/pocket-bridge/
 cp /mnt/pb/ui/* /root/pocket-bridge/ui/
 [ -f /root/.claude/CLAUDE.md ] || cp /mnt/pb/claude-env/CLAUDE.md /root/.claude/CLAUDE.md
 # Replace the generated tools section (written by the Java step) at the end of CLAUDE.md.
