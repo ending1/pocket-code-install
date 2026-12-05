@@ -433,3 +433,9 @@ body.wide .att-tile:hover, body.wide .add-btn:hover { background: var(--panel3);
 .lsp-doc { max-height: 55vh; overflow: auto; font-size: 13px; line-height: 1.5; }
 .lsp-doc pre { margin: 2px 0 8px; padding: 6px 8px; background: #1a1918; border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, "Cascadia Mono", "Roboto Mono", monospace; font-size: 12.5px; }
 .lsp-doc p { margin: 0 0 8px; white-space: pre-wrap; word-break: break-word; }
+
+/* session menu */
+.row { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.row .x { font-size: 18px; letter-spacing: 1px; }
+.opt-row.danger .main { color: #f87171; }
+.sess-menu-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }

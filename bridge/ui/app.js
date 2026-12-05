@@ -815,6 +815,64 @@ async function closeSession(id) {
   setTimeout(refreshSessions, 800);
 }
 
+// ------------------------------------------------------------------ session menu (⋯ or long press)
+
+let sessMenu = null; // { live: true, s } for a running session, { live: false, s } for a past one
+function openSessMenu(item, anchor) { sessMenu = item; openSheet('sessmenu', anchor); }
+
+// Long press on a row opens the menu; the click that follows the press is swallowed.
+function longPress(el, fn) {
+  let t = null; let fired = false; let x0 = 0; let y0 = 0;
+  const cancel = () => { if (t) { clearTimeout(t); t = null; } };
+  el.addEventListener('pointerdown', (e) => {
+    fired = false; x0 = e.clientX; y0 = e.clientY; cancel();
+    t = setTimeout(() => { t = null; fired = true; if (navigator.vibrate) navigator.vibrate(15); fn(); }, 500);
+  });
+  el.addEventListener('pointermove', (e) => { if (Math.abs(e.clientX - x0) > 10 || Math.abs(e.clientY - y0) > 10) cancel(); });
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) el.addEventListener(ev, cancel);
+  el.addEventListener('click', (e) => { if (fired) { fired = false; e.stopImmediatePropagation(); e.preventDefault(); } }, true);
+  el.addEventListener('contextmenu', (e) => { e.preventDefault(); cancel(); fn(); });
+}
+
+function sessMenuSheet() {
+  const m = sessMenu;
+  if (!m) return [];
+  const s = m.s;
+  const name = m.live ? (s.title || baseName(s.cwd)) : (s.preview || '(내용 없음)');
+  const item = (label, sub, fn, danger) => h('button', { class: 'opt-row' + (danger ? ' danger' : ''), onclick: fn },
+    h('span', { class: 'check' }, ''), h('div', { class: 'grow' }, h('div', { class: 'main' }, label), sub ? h('div', { class: 'sub' }, sub) : null));
+  const out = [h('div', { class: 'sheet-title' }, h('span', { class: 'sess-menu-name' }, name),
+    h('span', { class: 'muted' }, m.live ? (STATUS_KO[s.status] || s.status) : fmtAgo(s.mtime)))];
+  if (m.live) {
+    out.push(item('열기', null, () => { closeSheet(); connect(s.id); }));
+    if (s.status === 'busy' || (s.pendingPermissions || []).length) {
+      out.push(item('작업 멈추기', '지금 하던 일만 멈춥니다. 세션은 그대로 남습니다', async () => {
+        closeSheet();
+        try { await api('POST', '/api/sessions/' + s.id + '/interrupt'); toast('중지를 요청했습니다'); } catch (e) { toast(e.message); }
+      }));
+    }
+    out.push(item('세션 종료', 'Claude를 끕니다. 대화 내용은 최근 대화에 남아 이어갈 수 있습니다', async () => {
+      const working = s.status === 'busy' || (s.pendingPermissions || []).length;
+      if (working && !confirm('Claude가 작업 중입니다. 종료하면 하던 일이 중간에 끊깁니다. 종료할까요?')) return;
+      closeSheet();
+      await closeSession(s.id);
+    }, true));
+  } else {
+    out.push(item('이어가기', null, () => { closeSheet(); resumeSession(s.id); }));
+    out.push(item('목록에서 지우기', '대화 기록을 브리지 휴지통으로 옮깁니다 (30일 보관)', async () => {
+      if (!confirm('이 대화를 목록에서 지울까요?\n\n대화 기록 파일을 브리지 휴지통으로 옮겨 30일 동안 보관한 뒤 지웁니다. 이 대화는 더 이상 이어갈 수 없습니다. 바뀐 파일은 그대로 둡니다.')) return;
+      closeSheet();
+      try {
+        await api('DELETE', '/api/history/' + s.id);
+        toast('목록에서 지웠습니다');
+        if (state.sessionId === s.id) startNew();
+      } catch (e) { toast(e.body && e.body.live ? '실행 중인 세션입니다. 먼저 세션을 종료하세요.' : e.message); }
+      refreshSessions();
+    }, true));
+  }
+  return out;
+}
+
 const STATUS_KO = { starting: '시작 중', idle: '대기', busy: '작업 중', exited: '종료됨' };
 
 let refreshSeq = 0;
@@ -830,20 +888,29 @@ async function refreshSessions() {
     if (seq !== refreshSeq) return;
     const live = sessions.filter((s) => s.status !== 'exited');
     liveIds = new Set(live.map((s) => s.id));
-    $('#live-list').replaceChildren(...(live.length ? live.map((s) => h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : ''), onclick: () => connect(s.id) },
-      h('span', { class: 'dot ' + s.status }),
-      h('div', { class: 'grow' }, h('div', { class: 'main' }, s.title || baseName(s.cwd)), h('div', { class: 'sub' }, baseName(s.cwd) + ' · ' + (STATUS_KO[s.status] || s.status))),
-      s.pendingPermissions.length ? h('span', { class: 'badge-wait' }, '승인 ' + s.pendingPermissions.length) : null,
-      h('button', { class: 'x', title: '세션 닫기', onclick: (ev) => { ev.stopPropagation(); closeSession(s.id); } }, '✕'),
-    )) : [h('div', { class: 'empty-note' }, '실행 중인 세션 없음')]));
+    $('#live-list').replaceChildren(...(live.length ? live.map((s) => {
+      const more = h('button', { class: 'x', title: '세션 메뉴', 'aria-label': '세션 메뉴', onclick: (ev) => { ev.stopPropagation(); openSessMenu({ live: true, s }, more); } }, '⋯');
+      const row = h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : ''), onclick: () => connect(s.id) },
+        h('span', { class: 'dot ' + s.status }),
+        h('div', { class: 'grow' }, h('div', { class: 'main' }, s.title || baseName(s.cwd)), h('div', { class: 'sub' }, baseName(s.cwd) + ' · ' + (STATUS_KO[s.status] || s.status))),
+        s.pendingPermissions.length ? h('span', { class: 'badge-wait' }, '승인 ' + s.pendingPermissions.length) : null,
+        more);
+      longPress(row, () => openSessMenu({ live: true, s }, more));
+      return row;
+    }) : [h('div', { class: 'empty-note' }, '실행 중인 세션 없음')]));
   } catch (e) { toast(e.message); }
   try {
     const { sessions } = await api('GET', '/api/history?' + q({ cwd, limit: 40 }));
     if (seq !== refreshSeq) return;
     const past = sessions.filter((s) => !liveIds.has(s.id));
-    $('#hist-list').replaceChildren(...(past.length ? past.map((s) => h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : ''), onclick: () => resumeSession(s.id) },
-      h('div', { class: 'grow' }, h('div', { class: 'main' }, s.preview || '(내용 없음)'), h('div', { class: 'sub' }, fmtAgo(s.mtime))),
-    )) : [h('div', { class: 'empty-note' }, '이 폴더의 지난 대화 없음')]));
+    $('#hist-list').replaceChildren(...(past.length ? past.map((s) => {
+      const more = h('button', { class: 'x', title: '대화 메뉴', 'aria-label': '대화 메뉴', onclick: (ev) => { ev.stopPropagation(); openSessMenu({ live: false, s }, more); } }, '⋯');
+      const row = h('div', { class: 'row' + (s.id === state.sessionId ? ' current' : ''), onclick: () => resumeSession(s.id) },
+        h('div', { class: 'grow' }, h('div', { class: 'main' }, s.preview || '(내용 없음)'), h('div', { class: 'sub' }, fmtAgo(s.mtime))),
+        more);
+      longPress(row, () => openSessMenu({ live: false, s }, more));
+      return row;
+    }) : [h('div', { class: 'empty-note' }, '이 폴더의 지난 대화 없음')]));
   } catch (e) { $('#hist-list').replaceChildren(h('div', { class: 'empty-note' }, e.message)); }
 }
 
@@ -964,6 +1031,7 @@ function renderSheet() {
   else if (sheetKind === 'lspinfo') el.replaceChildren(...lspInfoSheet());
   else if (sheetKind === 'changes') el.replaceChildren(...changesSheet());
   else if (sheetKind === 'doctor') el.replaceChildren(...doctorSheet());
+  else if (sheetKind === 'sessmenu') el.replaceChildren(...sessMenuSheet());
 }
 
 let showMoreModels = false;

@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.16.0';
+const VERSION = '0.16.1';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -1859,6 +1859,21 @@ async function handle(req, res) {
   if (method === 'GET' && url.pathname === '/api/history') {
     const cwd = await safePath(url.searchParams.get('cwd') || CONFIG.defaultCwd);
     return sendJson(res, 200, { cwd, sessions: await listHistory(cwd, Math.min(Number(url.searchParams.get('limit')) || 50, 200)) });
+  }
+
+  // A past conversation taken off the list: its transcript (and the CLI's folder of the same
+  // name, if any) goes to the bridge trash, kept 30 days. Never one that is running.
+  if (method === 'DELETE' && parts[1] === 'history' && parts.length === 3) {
+    const id = parts[2];
+    if (!UUID_RE.test(id)) throw new HttpError(400, 'bad id');
+    const live = sessions.get(id) || [...sessions.values()].find((x) => x.info && x.info.claudeSessionId === id);
+    if (live && live.status !== 'exited') throw new HttpError(409, 'session is running; end it first', { live: true });
+    const f = await findTranscript(id);
+    if (!f) throw new HttpError(404, 'no such conversation');
+    const trash = await toTrash(f);
+    const side = f.slice(0, -6);
+    try { if ((await fsp.lstat(side)).isDirectory()) await toTrash(side); } catch { /* none */ }
+    return sendJson(res, 200, { ok: true, trash });
   }
 
   // --- files
