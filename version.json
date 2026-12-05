@@ -1,6 +1,6 @@
 {
   "bridge": "0.16.0",
-  "app": { "versionCode": 14, "versionName": "0.6.0", "file": "PocketCode.apk", "sha256": "a952accbf84f40425137d1d3894c16a7483a033b6a6cc14f2d6ac5b4d0223f01" },
+  "app": { "versionCode": 15, "versionName": "0.6.1", "file": "PocketCode.apk", "sha256": "540a3d3da90b64515216e4a541148e38510877c997a64cfc7cb22a44bdd5b5e0" },
   "files": {
     "server.js": "e0ba65c9e539a994d834c9452c5030a688b02bb86aa560d97baa957a4948c148",
     "ctl.js": "4a113939eb7eaf2efc270a33b609335f7bf8a098e3f5d2e2fcf0d73663e5dc0d",
