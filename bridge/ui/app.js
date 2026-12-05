@@ -928,6 +928,7 @@ function renderSheet() {
   else if (sheetKind === 'hits') el.replaceChildren(...hitsSheet());
   else if (sheetKind === 'attach') el.replaceChildren(...attachSheet());
   else if (sheetKind === 'update') el.replaceChildren(...updateSheet());
+  else if (sheetKind === 'lspinfo') el.replaceChildren(...lspInfoSheet());
 }
 
 let showMoreModels = false;
@@ -1491,6 +1492,121 @@ function plainEditor({ parent, doc, readOnly, onChange }) {
 
 const wrapPref = () => load('pocketEditorWrap') === '1';
 const completePref = () => load('pocketEditorComplete') !== '0';
+
+// ---- language servers (the bridge runs them): completion, explanations, error marks.
+// They start only when a file is edited (or ⓘ is tapped): Java's takes memory and time.
+const lspPref = () => load('pocketEditorLsp') !== '0';
+const LSP_FILE_RE = /\.(pyi?|m?[jt]sx?|c[jt]s|java)$/i;
+const lspLangOf = (p) => (/\.java$/i.test(p) ? 'java' : /\.pyi?$/i.test(p) ? 'python' : 'typescript');
+const lspMissing = new Set(); // languages this bridge has no server for (until the page reloads)
+const lspUsable = (t) => Boolean(t && t.path && t.ed && t.ed.relint && LSP_FILE_RE.test(t.path) && lspPref() && !t.legacy && !lspMissing.has(lspLangOf(t.path)));
+
+function lspNote(t, r) {
+  if (!r || r.available === false) return;
+  if (r.state === 'busy') {
+    if (t.lspBusyNote) return;
+    t.lspBusyNote = true;
+    setNote(t, { kind: 'info', lsp: true, text: `${r.name} 언어 서버가 다른 프로젝트에서 사용 중입니다 (메모리 때문에 하나씩). 그 파일을 1~2분 쓰지 않으면 이 프로젝트로 넘어옵니다. 그동안은 단어 자동 완성만 됩니다.` });
+    return;
+  }
+  if (r.state === 'starting') {
+    if (t.lspStartNote) return;
+    t.lspStartNote = true;
+    setNote(t, { kind: 'info', lsp: true, text: `${r.name} 언어 서버를 시작하는 중입니다${r.lang === 'java' ? ' (휴대폰에서는 처음에 1~3분 걸릴 수 있습니다)' : ''}. 그동안은 단어 자동 완성만 됩니다.` });
+  } else if (r.state === 'ready') { t.lspBusyNote = false; if (t.note && t.note.lsp) setNote(t, null); }
+}
+function lspFail(t, e) {
+  if (e.status !== 503 || t.lspFailShown) return; // a server that stopped (a slow answer is just skipped)
+  t.lspFailShown = true;
+  setNote(t, { kind: 'warn', lsp: true, text: e.message + ' — 단어 자동 완성으로 계속합니다.' });
+}
+function relintLater(t, ms) {
+  if (t.relintTimer) return;
+  t.relintTimer = setTimeout(() => { t.relintTimer = null; if (t.ed && t.lspOn && state.tabs.includes(t)) t.ed.relint(); }, ms);
+}
+
+function makeLsp(t) {
+  const post = async (name, extra) => {
+    if (!t.ed) return null;
+    const r = await api('POST', '/api/lsp/' + name, { path: t.path, text: t.ed.getText(), ...extra });
+    if (r.available === false) { lspMissing.add(lspLangOf(t.path)); renderBar(); return null; }
+    lspNote(t, r);
+    return r;
+  };
+  const guard = (fn) => async (...a) => { try { return await fn(...a); } catch (e) { lspFail(t, e); throw e; } };
+  return {
+    active: () => Boolean(t.lspOn && lspUsable(t)),
+    complete: guard(async (p) => { const r = await post('complete', p); if (!r) return null; return r.state === 'ready' ? r : { items: [], starting: true }; }),
+    resolve: async (token, index) => { const r = await post('resolve', { token, index }).catch(() => null); return r && !r.gone ? r : null; },
+    hover: guard(async (p) => { const r = await post('hover', p); return r && r.state === 'ready' ? (r.text || '') : null; }),
+    diagnostics: guard(async () => {
+      const r = await post('diagnostics', {});
+      if (!r) return null;
+      if (r.state !== 'ready') { relintLater(t, r.state === 'busy' ? 30000 : 3000); return null; }
+      if (r.pending) relintLater(t, 4000); // the server is still checking (Java builds the project first)
+      return r.items;
+    }),
+  };
+}
+
+// Turns the language server on for a tab (it starts on the bridge if needed).
+function lspStart(t) {
+  if (!lspUsable(t)) return false;
+  if (t.lspOn) return true;
+  t.lspOn = true;
+  api('POST', '/api/lsp/sync', { path: t.path, text: t.ed.getText() }).then((r) => {
+    if (r.available === false) { lspMissing.add(lspLangOf(t.path)); renderBar(); return; }
+    lspNote(t, r);
+    t.ed.relint();
+  }).catch((e) => lspFail(t, e));
+  return true;
+}
+
+function lspStop(t) {
+  clearTimeout(t.relintTimer); t.relintTimer = null;
+  if (t.lspOn && t.path) api('POST', '/api/lsp/close', { path: t.path }).catch(() => {});
+  t.lspOn = false;
+}
+
+let lspInfoState = null;
+async function lspInfo(t, anchor) {
+  if (t.showingDiff) toggleDiff(t);
+  lspStart(t);
+  const pos = t.ed.lspCursor();
+  const s = { word: t.ed.wordAt ? t.ed.wordAt() : '', diags: t.ed.diagnosticsHere(), loading: true, text: '', note: '' };
+  lspInfoState = s;
+  openSheet('lspinfo', anchor);
+  try {
+    const r = await api('POST', '/api/lsp/hover', { path: t.path, text: t.ed.getText(), ...pos, wait: 8000 });
+    if (r.available === false) { lspMissing.add(lspLangOf(t.path)); renderBar(); s.note = '이 언어의 언어 서버가 설치되어 있지 않습니다.'; }
+    else if (r.state === 'busy') { lspNote(t, r); s.note = `${r.name} 언어 서버가 다른 프로젝트에서 사용 중입니다.`; }
+    else if (r.state !== 'ready') { lspNote(t, r); s.note = `${r.name} 언어 서버를 시작하는 중입니다. 잠시 후 다시 눌러 주세요.`; }
+    else { lspNote(t, r); s.text = r.text || ''; }
+  } catch (e) { s.note = '설명을 가져오지 못했습니다: ' + e.message; }
+  s.loading = false;
+  if (sheetKind === 'lspinfo' && lspInfoState === s) renderSheet();
+}
+
+function lspInfoSheet() {
+  const s = lspInfoState || {};
+  const out = [h('div', { class: 'sheet-title' }, '설명', s.word ? h('span', { class: 'muted' }, `‘${s.word}’`) : null)];
+  const label = { error: '오류', warning: '경고' };
+  for (const d of s.diags || []) out.push(h('div', { class: 'lsp-diag ' + d.severity }, (label[d.severity] || '알림') + ': ' + d.message));
+  if (s.loading) out.push(h('div', { class: 'sheet-note' }, '불러오는 중…'));
+  else if (s.text && window.PocketCM && window.PocketCM.docNode) { const n = window.PocketCM.docNode(s.text); n.className = 'lsp-doc'; out.push(n); }
+  else if (s.note) out.push(h('div', { class: 'sheet-note' }, s.note));
+  else if (!(s.diags || []).length) out.push(h('div', { class: 'sheet-note' }, '커서 위치에 설명할 것이 없습니다. 이름 위에 커서를 두고 눌러 보세요.'));
+  return out;
+}
+
+let lspStatus = null; // GET /api/lsp/status, fetched when the editor menu opens
+function lspStatusText() {
+  if (!lspStatus) return '자동 완성·설명·오류 표시';
+  if (lspStatus.error) return '이 브리지에는 없습니다 (업데이트 필요)';
+  const on = lspStatus.languages.filter((l) => l.installed).map((l) => l.name);
+  const off = lspStatus.languages.filter((l) => !l.installed).map((l) => l.name);
+  return (on.length ? on.join(' · ') : '설치된 언어 서버 없음') + (off.length ? ` · 없음: ${off.join(', ')} (왼쪽 메뉴 > 개발 도구 관리에서 설치)` : '');
+}
 const FILE_KINDS = new Set(['loading', 'text', 'media', 'other', 'error']); // tabs that show one file
 const tabFor = (p) => state.tabs.find((t) => FILE_KINDS.has(t.kind) && (t.path === p || t.asked === p));
 const activeTab = () => state.tabs.find((t) => t.id === state.activeTab) || null;
@@ -1544,6 +1660,7 @@ function renderBar() {
     for (const id of ['#btn-undo', '#btn-redo']) $(id).classList.toggle('hidden', !t.editing);
     $('#btn-undo').disabled = !t.ed.canUndo(); $('#btn-redo').disabled = !t.ed.canRedo();
     $('#btn-diff').disabled = !(t.dirty || t.prev != null || t.showingDiff);
+    $('#btn-info').classList.toggle('hidden', !lspUsable(t));
     $('#btn-diff').textContent = t.showingDiff ? '비교 닫기' : '비교';
     $('#btn-diff').classList.toggle('primary', Boolean(t.showingDiff));
   }
@@ -1584,6 +1701,7 @@ function newTab(p, kind, label) {
 function closeTab(t, quiet) {
   if (!quiet && t.dirty && !confirm(`${t.label}: 저장하지 않은 편집을 버릴까요?`)) return false;
   t.seq++; // an answer still on the way is dropped
+  lspStop(t);
   pauseMedia(t);
   if (t.ed) t.ed.destroy(); if (t.diff) t.diff.destroy();
   if (t.blobUrl) URL.revokeObjectURL(t.blobUrl);
@@ -1652,7 +1770,8 @@ async function loadTab(t, size) {
     const host = h('div', { class: 'ed-host' });
     show(host);
     const make = CM ? CM.createEditor : plainEditor;
-    t.ed = make({ parent: host, doc: text, path: f.path, readOnly: true, wrap: t.wrap, complete: completePref(), onChange: () => onEdited(t) });
+    t.ed = make({ parent: host, doc: text, path: f.path, readOnly: true, wrap: t.wrap, complete: completePref(), onChange: () => onEdited(t),
+      lsp: CM && LSP_FILE_RE.test(f.path) ? makeLsp(t) : null });
     if (t.goto && t.ed.jumpTo) { const [ln, col] = t.goto; requestAnimationFrame(() => t.ed.jumpTo(ln, col)); }
     t.goto = null;
     if (t.legacy) setNote(t, { kind: 'info', text: `${t.legacy} 파일입니다. 저장하면 글자가 깨질 수 있어 여기서는 읽기만 됩니다.` });
@@ -1677,6 +1796,7 @@ function toggleEdit() {
   if (t.showingDiff) toggleDiff(t);
   t.editing = !t.editing;
   t.ed.setReadOnly(!t.editing);
+  if (t.editing) lspStart(t);
   if (t.editing && t.ed.view) t.ed.view.focus();
   renderBar();
 }
@@ -1905,6 +2025,11 @@ function edMoreSheet() {
     h('span', { class: 'check' }, on ? '✓' : ''), h('div', { class: 'grow' }, h('div', { class: 'main' }, main), sub ? h('div', { class: 'sub' }, sub) : null),
     key ? h('span', { class: 'key' }, key) : null);
   const nav = t.ed.jumpTo != null;
+  if (t.ed.relint && !lspStatus) {
+    lspStatus = { loading: true, languages: [] };
+    api('GET', '/api/lsp/status').then((r) => { lspStatus = r; }, () => { lspStatus = { error: true, languages: [] }; })
+      .then(() => { if (sheetKind === 'edmore') renderSheet(); });
+  }
   const wordSub = word ? `‘${word}’` : '커서를 이름 위에 두세요';
   return [
     h('div', { class: 'sheet-title' }, '편집기'),
@@ -1914,11 +2039,16 @@ function edMoreSheet() {
     row('줄 이동', null, () => { closeSheet(); if (t.showingDiff) toggleDiff(t); t.ed.gotoLine(); }, 'Ctrl+Alt+G'),
     h('div', { class: 'sheet-sep' }),
     row('자동 줄바꿈', null, () => { t.wrap = !t.wrap; t.ed.setWrap(t.wrap); store('pocketEditorWrap', t.wrap ? '1' : '0'); renderSheet(); }, null, t.wrap),
-    t.ed.setComplete ? row('자동 완성', '키워드와 파일 안의 단어', () => {
+    t.ed.setComplete ? row('자동 완성', '입력하면 목록 (언어 서버가 없으면 파일 안의 단어)', () => {
       const on = !completePref(); store('pocketEditorComplete', on ? '1' : '0');
       for (const x of state.tabs) if (x.ed && x.ed.setComplete) x.ed.setComplete(on);
       renderSheet();
     }, null, completePref()) : null,
+    t.ed.relint ? row('언어 서버', lspStatusText(), () => {
+      const on = !lspPref(); store('pocketEditorLsp', on ? '1' : '0');
+      for (const x of state.tabs) { if (on && x.editing) lspStart(x); if (!on) lspStop(x); if (x.ed && x.ed.relint) x.ed.relint(); }
+      renderSheet(); renderBar();
+    }, null, lspPref()) : null,
   ].filter(Boolean);
 }
 
@@ -2723,6 +2853,7 @@ const withEd = (fn) => () => { const t = activeTab(); if (t && t.ed) { if (t.sho
 $('#btn-undo').onclick = withEd((t) => t.ed.undo());
 $('#btn-redo').onclick = withEd((t) => t.ed.redo());
 $('#btn-find').onclick = withEd((t) => t.ed.toggleSearch());
+$('#btn-info').onclick = (e) => { const t = activeTab(); if (t && t.ed && t.ed.lspCursor) lspInfo(t, e.currentTarget); };
 $('#btn-outline').onclick = (e) => { const t = activeTab(); if (t && t.ed) { if (t.showingDiff) toggleDiff(t); outlineFilter = ''; openSheet('outline', e.currentTarget); } };
 $('#btn-more').onclick = (e) => { const t = activeTab(); if (t && t.ed) openSheet('edmore', e.currentTarget); };
 $('#btn-replace').onclick = () => openReplace({ dir: state.filesPath, q: $('#search-q').value.trim() });

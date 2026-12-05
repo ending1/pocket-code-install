@@ -395,3 +395,11 @@ body.wide .sym-row:hover { background: var(--panel2); }
 .msg.user .msg-pics:last-child, .msg.user .msg-pics-note:last-child { margin-bottom: 0; }
 body.wide .att-tile:hover, body.wide .add-btn:hover { background: var(--panel3); }
 .foot-row.new .muted { color: var(--accent); font-weight: 600; }
+
+/* language server: the ⓘ sheet */
+.lsp-diag { margin: 4px 0 8px; padding: 6px 9px; border-left: 4px solid #6cb6ff; background: #ffffff08; border-radius: 4px; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+.lsp-diag.error { border-left-color: #e5534b; }
+.lsp-diag.warning { border-left-color: #d4a72c; }
+.lsp-doc { max-height: 55vh; overflow: auto; font-size: 13px; line-height: 1.5; }
+.lsp-doc pre { margin: 2px 0 8px; padding: 6px 8px; background: #1a1918; border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, "Cascadia Mono", "Roboto Mono", monospace; font-size: 12.5px; }
+.lsp-doc p { margin: 0 0 8px; white-space: pre-wrap; word-break: break-word; }

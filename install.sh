@@ -8,8 +8,10 @@
 # Safe to run again: finished steps are skipped or redone harmlessly.
 #
 # Settings (environment variables, all optional):
-#   POCKET_TOOLS    tools to add without asking, comma list: java8,java6,java21,python
-#                   ("none" for none; java6 = JDK 8 compiling for Java 6, see java_setup)
+#   POCKET_TOOLS    tools to add without asking, comma list: java8,java6,java21,python,javals
+#                   ("none" for none; java6 = JDK 8 compiling for Java 6, see java_setup;
+#                   javals = Java code completion in the editor, needs and adds java21)
+#   POCKET_LSP=0    skip the Python/JavaScript language servers (editor code completion)
 #   POCKET_YES=1    take the default answer for every question (no prompts)
 #   POCKET_BASE     where the bridge files and APK are downloaded from
 #   CLAUDE_VERSION  Claude Code version (the bridge is tested with the default)
@@ -86,6 +88,57 @@ mkdir -p /root/.claude
 JAVA_SETUP
 }
 
+# Script run inside Ubuntu (as root): language servers for the editor (code completion,
+# explanations, error marks), in /root/.pocket-lsp where the bridge looks for them.
+# Python and JavaScript/TypeScript always (npm, about 65MB); Java (Eclipse JDT LS, about
+# 50MB, runs on Java 21) when WANT_JAVA_LS=1. Versions are pinned; a rerun skips what is there.
+lsp_setup() { cat <<'LSP_SETUP'
+set -e
+L=/root/.pocket-lsp
+mkdir -p "$L/node_modules"
+cd "$L"
+# Plain downloads from the npm registry, checked against the registry's sha512: npm
+# itself trips over proot now and then (cache renames fail). None of these packages
+# has dependencies; the bridge runs their files with node directly.
+fetch_pkg() {  # name version sha512(base64)
+  local n=$1 v=$2 sum=$3 tgz=/tmp/pocket-lsp-$1.tgz got
+  curl -fsSL --retry 3 -o "$tgz" "https://registry.npmjs.org/$n/-/$n-$v.tgz"
+  got=$(node -e 'process.stdout.write(require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64"))' "$tgz")
+  if [ "$got" != "$sum" ]; then echo "$n $v: checksum mismatch"; rm -f "$tgz"; return 1; fi
+  rm -rf "node_modules/$n.new" && mkdir -p "node_modules/$n.new"
+  tar xzf "$tgz" -C "node_modules/$n.new" --strip-components=1 --no-same-owner
+  rm -rf "node_modules/$n" && mv "node_modules/$n.new" "node_modules/$n" && rm -f "$tgz"
+}
+# typescript-language-server 5 needs Node 20 or newer; older Node gets 4.x.
+NODE_MAJOR=$(node -p 'process.versions.node.split(".")[0]')
+if [ "$NODE_MAJOR" -ge 20 ]; then TSLS="5.1.3 r+pAcYtWdN8tKlYZPwiiHNA2QPjXnI02NrW5Sf2cVM3TRtuQ3V9EKKwOxqwaQ0krsaEXk/CbN90I5erBuf84Vg=="
+else TSLS="4.3.4 0pQ4ffAarsf10VwFhyyyqNJhuDd4r6f4dSsQN38WdbQ3WVxqi08p/bI//v1VnOV5CSVd4AeOUY/jfJYheHTQPQ=="; fi
+WANT="pyright@1.1.414 typescript@5.9.3 typescript-language-server@${TSLS%% *}"
+if [ "$(cat versions 2>/dev/null)" != "$WANT" ]; then
+  rm -f versions
+  fetch_pkg pyright 1.1.414 'FPZZb51jepDX4eP7TEYDeNFtmE3WgwkkEcJpvH3/QmUSsj0EAy3LXu+xB4T/FWDejtsXlCfFr/rbWFjwuwuXww=='
+  fetch_pkg typescript 5.9.3 'jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw=='
+  fetch_pkg typescript-language-server ${TSLS%% *} "${TSLS#* }"
+  echo "$WANT" > versions
+fi
+echo "python/js language servers: $WANT"
+if [ "${WANT_JAVA_LS:-}" = 1 ]; then
+  # 1.61 is the last JDT LS that runs on Java 21 (1.62 and later need Java 25).
+  JV=1.61.0-202609031315
+  SHA=338e7e73d61836651ba2453919a0d34fa763eb4e7c03342092309bffb8934c64
+  if [ "$(cat jdtls/pocket-version 2>/dev/null)" != "$JV" ]; then
+    curl -fsSL --retry 3 -o /tmp/jdtls.tgz "https://download.eclipse.org/jdtls/milestones/${JV%%-*}/jdt-language-server-$JV.tar.gz"
+    echo "$SHA  /tmp/jdtls.tgz" | sha256sum -c -
+    rm -rf jdtls.new && mkdir jdtls.new && tar xzf /tmp/jdtls.tgz -C jdtls.new
+    echo "$JV" > jdtls.new/pocket-version
+    rm -rf jdtls && mv jdtls.new jdtls && rm -f /tmp/jdtls.tgz
+  fi
+  ls /usr/lib/jvm 2>/dev/null | grep -Eq '^java-(2[1-9]|[3-9][0-9])' || echo "warning: no Java 21 or newer in /usr/lib/jvm; the Java language server needs it"
+  echo "java language server: $JV"
+fi
+LSP_SETUP
+}
+
 # Everything is inside main(), so a download cut short by the network runs nothing.
 main() {
 set -e
@@ -120,6 +173,15 @@ run() {
   local pid=$! n=0
   while kill -0 $pid 2>/dev/null; do pause 1; n=$((n + 1)); if [ $((n % 5)) -eq 0 ]; then printf '.'; fi; done
   if wait $pid; then printf ' %s완료%s\n' "$c_ok" "$c_off"; else printf '\n'; fail "$what"; fi
+}
+# Like run, but a failure only warns: for optional parts (the install goes on).
+try_run() {
+  local what=$1; shift
+  printf '  %s ' "$what"
+  "$@" >>"$LOG" 2>&1 &
+  local pid=$! n=0
+  while kill -0 $pid 2>/dev/null; do pause 1; n=$((n + 1)); if [ $((n % 5)) -eq 0 ]; then printf '.'; fi; done
+  if wait $pid; then printf ' %s완료%s\n' "$c_ok" "$c_off"; else printf ' 건너뜀 (나중에 같은 명령으로 다시 시도, 기록: %s)\n' "$LOG"; fi
 }
 have_tty() { [ -r /dev/tty ] && [ -w /dev/tty ] && (exec </dev/tty) 2>/dev/null; }
 ask() {  # ask "question" default(y/n) -> returns 0 for yes
@@ -166,17 +228,20 @@ if [ -z "$TOOLS" ] && have_tty && [ "${POCKET_YES:-}" != 1 ]; then
   2) Java 6 빌드 지원 (Java 8로 Java 6용 컴파일, 1번 포함)
   3) Java 21 (JDK) + Maven
   4) Python 3 (pip, venv)
+  5) Java 코드 자동완성 (편집기용 언어 서버 약 50MB, 3번 포함)
   0) 추가 없음
+(Python·JavaScript 코드 자동완성은 기본으로 들어갑니다)
 EOF
   printf '번호 [0]: ' >/dev/tty
   read -r pick </dev/tty || pick=
   TOOLS=
   for n in $(echo "${pick:-0}" | tr ', ' '  '); do
     case "$n" in 1) TOOLS="$TOOLS,java8" ;; 2) TOOLS="$TOOLS,java6" ;; 3) TOOLS="$TOOLS,java21" ;;
-      4) TOOLS="$TOOLS,python" ;; esac
+      4) TOOLS="$TOOLS,python" ;; 5) TOOLS="$TOOLS,javals" ;; esac
   done
 fi
 case ",$TOOLS," in *,java6,*) TOOLS="$TOOLS,java8" ;; esac
+case ",$TOOLS," in *,javals,*) case ",$TOOLS," in *,java21,*) ;; *) TOOLS="$TOOLS,java21" ;; esac ;; esac
 PKGS="nodejs npm git ripgrep curl ca-certificates"
 case ",$TOOLS," in *,java8,*) PKGS="$PKGS openjdk-8-jdk-headless maven ant" ;; esac
 case ",$TOOLS," in *,java21,*) PKGS="$PKGS openjdk-21-jdk-headless maven" ;; esac
@@ -223,6 +288,15 @@ if [ -n "$JDK_DEFAULT" ] || ub test -d /usr/lib/jvm; then
   run "Java 설정 (jdk 전환 명령$(case ",$TOOLS," in *,java6,*) printf ', Java 6 API 약 65MB';; esac))" \
     proot-distro login ubuntu --bind "$WORK:/mnt/pw" -- env JDK_DEFAULT="$JDK_DEFAULT" \
       WANT_JDK6="$(case ",$TOOLS," in *,java6,*) echo 1;; esac)" bash /mnt/pw/java-setup.sh
+fi
+
+if [ "${POCKET_LSP:-1}" != 0 ]; then
+  WANT_JAVA_LS=
+  case ",$TOOLS," in *,javals,*) WANT_JAVA_LS=1 ;; esac
+  ub test -d /root/.pocket-lsp/jdtls && WANT_JAVA_LS=1  # keep an installed one up to date
+  lsp_setup >"$WORK/lsp-setup.sh"
+  try_run "코드 자동완성 언어 서버 (Python·JS$([ -n "$WANT_JAVA_LS" ] && printf ', Java'), 약 $([ -n "$WANT_JAVA_LS" ] && echo 115 || echo 65)MB)" \
+    proot-distro login ubuntu --bind "$WORK:/mnt/pw" -- env WANT_JAVA_LS="$WANT_JAVA_LS" bash /mnt/pw/lsp-setup.sh
 fi
 
 # ---- 5. bridge
