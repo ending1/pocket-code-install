@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.16.1';
+const VERSION = '0.16.2';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -58,6 +58,23 @@ function log(...a) { console.log(new Date().toISOString(), ...a); }
 
 fs.mkdirSync(CONFIG.stateDir, { recursive: true, mode: 0o700 });
 const TOKEN_FILE = path.join(CONFIG.stateDir, 'token');
+
+// Names the user gave conversations (id -> name), kept apart from the CLI's own files.
+const NAMES_FILE = path.join(CONFIG.stateDir, 'names.json');
+const convNames = new Map();
+try { for (const [k, v] of Object.entries(JSON.parse(fs.readFileSync(NAMES_FILE, 'utf8')))) if (typeof v === 'string') convNames.set(k, v); } catch { /* none yet */ }
+function saveNames() {
+  const tmp = NAMES_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(convNames), null, 1), { mode: 0o600 });
+  fs.renameSync(tmp, NAMES_FILE);
+}
+function cleanName(v) {
+  if (v == null) return '';
+  if (typeof v !== 'string') throw new HttpError(400, 'name must be a string');
+  const n = v.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (n.length > 100) throw new HttpError(400, 'name is too long (100 characters at most)');
+  return n;
+}
 let TOKEN;
 try {
   TOKEN = fs.readFileSync(TOKEN_FILE, 'utf8').trim();
@@ -513,7 +530,7 @@ class Session {
 
   summary() {
     return {
-      id: this.id, cwd: this.cwd, status: this.status, resumed: this.resumed, title: this.title,
+      id: this.id, cwd: this.cwd, status: this.status, resumed: this.resumed, title: convNames.get(this.id) || this.title, named: convNames.has(this.id),
       permissionMode: this.permissionMode, model: this.model, resolvedModel: this.applied.model || this.info.model || null,
       effort: this.applied.effort || this.effort,
       createdAt: this.createdAt, lastActivity: this.lastActivity, lastSeq: this.seq,
@@ -692,6 +709,7 @@ async function listHistory(cwd, limit) {
   const out = items.slice(0, limit);
   for (const it of out) {
     it.preview = await firstUserText(it.full);
+    it.name = convNames.get(it.id) || null;
     it.live = sessions.has(it.id) && sessions.get(it.id).status !== 'exited';
     delete it.full;
   }
@@ -1387,7 +1405,7 @@ function attention() {
   return {
     at: Date.now(), version: VERSION,
     sessions: [...sessions.values()].map((s) => ({
-      id: s.id, title: s.title, cwd: s.cwd, status: s.status, busySince: s.status === 'busy' ? s.busySince : null,
+      id: s.id, title: convNames.get(s.id) || s.title, cwd: s.cwd, status: s.status, busySince: s.status === 'busy' ? s.busySince : null,
       turns: s.turns, lastResult: s.lastResult, lastActivity: s.lastActivity, exitCode: s.exitCode,
       pending: [...s.pending.values()].map((p) => ({
         requestId: p.requestId, toolName: p.toolName, summary: permSummary(p).text, full: permSummary(p).full,
@@ -1873,7 +1891,21 @@ async function handle(req, res) {
     const trash = await toTrash(f);
     const side = f.slice(0, -6);
     try { if ((await fsp.lstat(side)).isDirectory()) await toTrash(side); } catch { /* none */ }
+    if (convNames.delete(id)) saveNames();
     return sendJson(res, 200, { ok: true, trash });
+  }
+
+  // Rename a conversation (running or past); an empty name gives back the default title.
+  if (method === 'PUT' && parts[1] === 'names' && parts.length === 3) {
+    const id = parts[2];
+    if (!UUID_RE.test(id)) throw new HttpError(400, 'bad id');
+    const name = cleanName((await readJson(req)).name);
+    const live = sessions.get(id);
+    if (!live && !(await findTranscript(id))) throw new HttpError(404, 'no such conversation');
+    if (name) convNames.set(id, name); else convNames.delete(id);
+    saveNames();
+    if (live) live.push({ kind: 'renamed', name: name || null, title: name || live.title });
+    return sendJson(res, 200, { ok: true, name: name || null });
   }
 
   // --- files

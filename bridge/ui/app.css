@@ -439,3 +439,7 @@ body.wide .att-tile:hover, body.wide .add-btn:hover { background: var(--panel3);
 .row .x { font-size: 18px; letter-spacing: 1px; }
 .opt-row.danger .main { color: #f87171; }
 .sess-menu-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.rename-box { padding: 4px 10px 10px; }
+.rename-input { width: 100%; box-sizing: border-box; font-size: 16px; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--panel2); color: var(--text); }
+.rename-input:focus { outline: none; border-color: var(--accent); }
