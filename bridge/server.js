@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.15.1';
+const VERSION = '0.16.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -231,6 +231,21 @@ class Session {
     this.reqCounter = 0;
     this.info = {}; // from system/init
     this.exitCode = null;
+    this.prompts = []; // { id, text, ts }: messages sent here; files can go back to before each
+    // Finished turns and how the last one ended (app notifications); a resume continues them.
+    this.turns = previous ? previous.turns : 0;
+    this.lastResult = previous ? previous.lastResult : null;
+    this.rewinding = false; // files are being put back: no new message meanwhile
+    this.changesSince = null; // the message the last change list counts from
+    this.busySince = null;
+    this.lastChanges = null; // Set of paths from the last change list (what the file routes accept)
+    // Told to Claude with the next message after files were put back (kept across a resume).
+    this.rewindNote = previous ? previous.rewindNote : null;
+  }
+
+  // After files were put back from the app, Claude's picture of them is out of date.
+  noteRewind(what) {
+    this.rewindNote = (this.rewindNote ? this.rewindNote + '; ' : '') + what;
   }
 
   start() {
@@ -243,7 +258,8 @@ class Session {
 
     this.proc = spawn(CONFIG.claudeBin, args, {
       cwd: this.cwd,
-      env: { ...process.env, DISABLE_AUTOUPDATER: '1' },
+      // File checkpoints: lets the app list Claude's changes and put files back (rewind_files).
+      env: { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: 'true' },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.proc.on('error', (e) => this.push({ kind: 'bridge_error', message: 'spawn failed: ' + e.message }));
@@ -425,7 +441,12 @@ class Session {
       this.permissionMode = normMode(m.permissionMode); // changed by the CLI itself, e.g. on leaving plan mode
       this.pushSettings();
     }
-    if (m.type === 'result') this.status = 'idle';
+    if (m.type === 'result') {
+      this.status = 'idle';
+      this.turns++;
+      this.lastResult = { n: this.turns, ok: m.subtype === 'success' && !m.is_error, subtype: m.subtype || null,
+        text: typeof m.result === 'string' ? m.result.slice(0, 400) : '', ms: m.duration_ms || null, ts: Date.now() };
+    }
     this.push({ kind: 'claude', data: m });
   }
 
@@ -434,16 +455,26 @@ class Session {
     if (typeof text !== 'string') throw new HttpError(400, 'text must be a string');
     const imgs = checkImages(images);
     if (!text.trim() && !imgs.length) throw new HttpError(400, 'text required');
+    if (this.rewinding) throw new HttpError(409, 'files are being put back; send again in a moment', { busy: true });
     // Images first, then the request: that is the order the API docs recommend.
-    const content = imgs.length
+    // Files were put back from the app since the last message: say so first.
+    const note = this.rewindNote ? `[Pocket Code 앱 알림] 사용자가 앱에서 파일을 되돌렸습니다: ${this.rewindNote}. 이 파일들은 지금 디스크에 있는 내용이 기준이니, 필요하면 다시 읽고 진행하세요.` : null;
+    const content = imgs.length || note
       ? [...imgs.map((i) => ({ type: 'image', source: { type: 'base64', media_type: i.mediaType, data: i.data } })),
+        ...(note ? [{ type: 'text', text: note }] : []),
         ...(text.trim() ? [{ type: 'text', text }] : [])]
       : text;
-    this.write({ type: 'user', message: { role: 'user', content } });
+    // Our own id for the message: the CLI keeps it, and file checkpoints are taken per message.
+    const id = crypto.randomUUID();
+    this.write({ type: 'user', uuid: id, message: { role: 'user', content } });
+    this.rewindNote = null;
+    this.prompts.push({ id, text: text.trim() ? text.slice(0, 200) : `사진 ${imgs.length}장`, ts: Date.now() });
+    if (this.prompts.length > 2000) this.prompts.splice(0, this.prompts.length - 2000);
+    this.busySince = Date.now();
     if (!this.title) this.title = text.trim() ? text.slice(0, 120) : `사진 ${imgs.length}장`;
     this.status = 'busy';
     this.lastActivity = Date.now();
-    const ev = { kind: 'user_sent', text };
+    const ev = { kind: 'user_sent', text, id };
     if (imgs.length) ev.images = imgs.length;
     if (typeof attachId === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(attachId)) ev.attachId = attachId;
     this.push(ev);
@@ -713,7 +744,7 @@ function blockText(content) {
   return content.map((b) => (b.type === 'text' ? b.text : b.type === 'image' ? '[이미지]' : '[' + b.type + ']')).join('\n');
 }
 
-const INTERNAL_USER_TEXT = /^\s*<(command-|local-command|system-reminder|bash-|task-notification)/;
+const INTERNAL_USER_TEXT = /^\s*(<(command-|local-command|system-reminder|bash-|task-notification)|\[Pocket Code 앱 알림\])/;
 
 // Turns the CLI's JSONL log into the items the UI draws: user text, assistant
 // text, tool calls and their results. Everything else in the log is internal.
@@ -743,7 +774,7 @@ async function readTranscript(id, limit = 600) {
     const ts = Date.parse(m.timestamp) || 0;
     const c = m.message.content;
     if (m.type === 'user') {
-      if (typeof c === 'string') { if (c.trim() && !INTERNAL_USER_TEXT.test(c)) items.push({ t: 'user', text: c, ts }); continue; }
+      if (typeof c === 'string') { if (c.trim() && !INTERNAL_USER_TEXT.test(c)) items.push({ t: 'user', text: c, ts, id: m.uuid }); continue; }
       if (!Array.isArray(c)) continue;
       const userText = [];
       for (const b of c) {
@@ -754,7 +785,7 @@ async function readTranscript(id, limit = 600) {
         } else if (b.type === 'text' && b.text.trim() && !INTERNAL_USER_TEXT.test(b.text)) userText.push(b.text);
         else if (b.type === 'image') userText.push('[이미지]');
       }
-      if (userText.length) items.push({ t: 'user', text: userText.join('\n'), ts });
+      if (userText.length) items.push({ t: 'user', text: userText.join('\n'), ts, id: m.uuid });
     } else if (Array.isArray(c)) {
       for (const b of c) {
         if (b.type === 'text' && b.text.trim()) items.push({ t: 'text', text: b.text, ts });
@@ -1336,6 +1367,331 @@ async function serveUi(res, rel) {
   res.end(buf);
 }
 
+// ---------------------------------------------------------------- attention (app notifications)
+// The app polls this while it is in the background, and tells the user when Claude
+// waits for an approval or has finished. Small on purpose: it runs every few seconds.
+
+const INTERACTIVE_TOOLS = new Set(['AskUserQuestion']); // need a choice, not just allow/deny
+
+// What the approval is about, for a notification. `full`: the summary is all of the
+// request worth seeing (a short command or a path), so allowing from the notification
+// is allowing what was shown; otherwise the app must be opened to see it.
+function permSummary(p) {
+  const i = p.input && typeof p.input === 'object' ? p.input : {};
+  const s = String(i.command || i.file_path || i.notebook_path || i.url || i.query || i.pattern || i.description || i.prompt || JSON.stringify(i) || '');
+  const shown = ['Bash', 'Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'WebFetch', 'WebSearch', 'Read', 'Glob', 'Grep'].includes(p.toolName);
+  return { text: s.slice(0, 300), full: shown && s.length <= 300 };
+}
+
+function attention() {
+  return {
+    at: Date.now(), version: VERSION,
+    sessions: [...sessions.values()].map((s) => ({
+      id: s.id, title: s.title, cwd: s.cwd, status: s.status, busySince: s.status === 'busy' ? s.busySince : null,
+      turns: s.turns, lastResult: s.lastResult, lastActivity: s.lastActivity, exitCode: s.exitCode,
+      pending: [...s.pending.values()].map((p) => ({
+        requestId: p.requestId, toolName: p.toolName, summary: permSummary(p).text, full: permSummary(p).full,
+        description: p.input && typeof p.input.description === 'string' ? p.input.description.slice(0, 200) : null,
+        interactive: INTERACTIVE_TOOLS.has(p.toolName), ts: p.ts,
+      })),
+    })),
+  };
+}
+
+// ---------------------------------------------------------------- changes (file checkpoints)
+// Claude Code keeps a copy of every file before its Edit/Write tools change it
+// (~/.claude/file-history/<session>/<sha256(path)[0:16]>@v<n>; v1 = before the first
+// change in the session; no v1 = the file did not exist). The CLI's rewind_files
+// control request puts files back as they were before a given user message, and with
+// dry_run lists what would change. Checked on CLI 2.1.334 (2026-12-05), also after --resume.
+// Changes made by shell commands (Bash) are not tracked by the CLI, so not here either.
+
+const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const CHANGE_MAX_BYTES = 1024 * 1024;
+const REWIND_TIMEOUT_MS = 60000;
+
+function needAlive(s) { if (!s.alive() || s.status === 'starting') throw new HttpError(409, 'session is not running', { notRunning: true }); }
+function needIdle(s) {
+  needAlive(s);
+  if (s.status === 'busy' || s.pending.size || s.rewinding) throw new HttpError(409, 'Claude is working; try again when the turn has ended', { busy: true });
+}
+
+// User messages files can go back to, oldest first: earlier turns (resumed sessions) and ours.
+function promptIds(s) {
+  const out = [];
+  const seen = new Set();
+  const add = (id, text, ts) => { if (id && UUID_RE.test(id) && !seen.has(id)) { seen.add(id); out.push({ id, text: String(text || '').slice(0, 120), ts: ts || 0 }); } };
+  for (const it of (s.history && s.history.items) || []) if (it.t === 'user') add(it.id, it.text, it.ts);
+  for (const p of s.prompts) add(p.id, p.text, p.ts);
+  return out;
+}
+
+function historyDir(s) { return path.join(CLAUDE_DIR, 'file-history', (s.info && s.info.claudeSessionId) || s.id); }
+function backupFile(s, file, v = 1) {
+  return path.join(historyDir(s), crypto.createHash('sha256').update(file).digest('hex').slice(0, 16) + '@v' + v);
+}
+
+const isFile = (p) => fsp.stat(p).then((x) => x.isFile()).catch(() => false);
+
+// Was `file` made in this session (so putting it back means taking it away)? A missing
+// backup alone is not proof: the CLI also cleans old backups up. So: true only when the
+// CLI clearly keeps backups for this session and the file is not older than the session;
+// null = cannot tell (then the app offers no per-file revert for it).
+async function createdHere(s, file, sinceTs) {
+  if (await isFile(backupFile(s, file))) return false;
+  if (!(await fsp.stat(historyDir(s)).then((x) => x.isDirectory()).catch(() => false))) return null;
+  const st = await fsp.lstat(file).catch(() => null);
+  if (st && st.birthtimeMs > 0 && sinceTs && st.birthtimeMs < sinceTs - 2000) return null;
+  return true;
+}
+
+// Files taken away by a revert go here, never straight to nothing (kept 30 days).
+const TRASH_DIR = path.join(CONFIG.stateDir, 'trash');
+async function toTrash(real) {
+  const dir = path.join(TRASH_DIR, new Date().toISOString().replace(/[:.]/g, '-'));
+  await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+  const dest = path.join(dir, real.replace(/^\/+/, '').replace(/\//g, '__'));
+  try { await fsp.rename(real, dest); } catch (e) {
+    if (e.code === 'EXDEV') { await fsp.copyFile(real, dest); await fsp.rm(real); } else if (e.code !== 'ENOENT') throw e;
+  }
+  return dest;
+}
+setTimeout(async () => {
+  try {
+    for (const d of await fsp.readdir(TRASH_DIR)) {
+      const p = path.join(TRASH_DIR, d);
+      if (Date.now() - (await fsp.stat(p)).mtimeMs > 30 * 86400000) await fsp.rm(p, { recursive: true, force: true });
+    }
+  } catch { /* no trash yet */ }
+}, 60000).unref();
+
+// Every file changed since the first message this session knows, with what can be done about it.
+async function sessionChanges(s) {
+  needAlive(s);
+  const ids = promptIds(s);
+  // The first few earlier messages, then the first one sent here: messages from before
+  // checkpoints were on have none, and the CLI says so (canRewind false).
+  const tries = ids.slice(0, 6);
+  const own = s.prompts[0] && ids.find((p) => p.id === s.prompts[0].id);
+  if (own && !tries.includes(own)) tries.push(own);
+  let r = null; let since = null;
+  for (const p of tries) {
+    const x = await s.controlP({ subtype: 'rewind_files', user_message_id: p.id, dry_run: true }, REWIND_TIMEOUT_MS);
+    if (x.canRewind) { r = x; since = p; break; }
+    if (!r) r = x;
+  }
+  if (!since) { s.lastChanges = new Set(); return { since: null, files: [], insertions: 0, deletions: 0, note: ids.length ? (r && r.error) || null : null }; }
+  const files = [];
+  for (const f of (r.filesChanged || []).slice(0, 500)) {
+    if (typeof f !== 'string' || !path.isAbsolute(f)) continue;
+    const created = await createdHere(s, f, since.ts);
+    const now = await isFile(f);
+    let canRevert = created !== null;
+    try { await safePath(f, { mustExist: false }); } catch { canRevert = false; } // writes stay inside the roots
+    files.push({ path: f, status: created === null ? 'unknown' : created ? 'created' : !now ? 'deleted' : 'modified', canRevert });
+  }
+  s.lastChanges = new Set(files.map((f) => f.path));
+  s.changesSince = since;
+  return { since: { id: since.id, text: since.text }, files, insertions: r.insertions || 0, deletions: r.deletions || 0 };
+}
+
+async function readSmall(p) {
+  let buf;
+  try { buf = await fsp.readFile(p); } catch (e) { if (e.code === 'ENOENT') return { text: null }; throw e; }
+  if (buf.length > CHANGE_MAX_BYTES) return { text: null, tooBig: true, size: buf.length };
+  if (buf.includes(0)) return { text: null, binary: true, size: buf.length };
+  return { text: buf.toString('utf8'), size: buf.length };
+}
+
+// Before (session start) and now, for one file of the last change list.
+async function changeFile(s, file) {
+  if (typeof file !== 'string' || !s.lastChanges || !s.lastChanges.has(file)) throw new HttpError(404, 'not in the change list; reload it');
+  // Same rule as the file API: contents only from inside the roots.
+  try { await safePath(file, { mustExist: false }); } catch { return { path: file, before: null, after: null, outside: true }; }
+  const before = await readSmall(backupFile(s, file));
+  const after = await readSmall(file);
+  const created = await createdHere(s, file, s.changesSince && s.changesSince.ts);
+  return { path: file, before: before.text, after: after.text, created: created === true, unknown: created === null,
+    tooBig: Boolean(before.tooBig || after.tooBig), binary: Boolean(before.binary || after.binary) };
+}
+
+// One file back to how it was when the session started. A file made in this session is
+// moved to the bridge's trash folder (not deleted), and only when that is certain.
+async function revertFile(s, file) {
+  needIdle(s);
+  if (typeof file !== 'string' || !s.lastChanges || !s.lastChanges.has(file)) throw new HttpError(404, 'not in the change list; reload it');
+  const st = await fsp.lstat(file).catch(() => null);
+  if (st && st.isSymbolicLink()) throw new HttpError(409, 'the path is a symbolic link now; not touching it');
+  const real = await safePath(file, { mustExist: false });
+  s.rewinding = true;
+  try {
+    let buf = null;
+    try { buf = await fsp.readFile(backupFile(s, file)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    let trashed = null;
+    if (buf) await atomicWrite(real, buf);
+    else {
+      if ((await createdHere(s, file, s.changesSince && s.changesSince.ts)) !== true) throw new HttpError(409, 'no copy from before this session; cannot tell what it was', { unknown: true });
+      trashed = await toTrash(real);
+    }
+    s.lastChanges.delete(file);
+    s.noteRewind(`${file} → 세션 시작 전 상태${buf ? '' : ' (이 세션에서 만든 파일이라 치움)'}`);
+    s.push({ kind: 'file_reverted', path: file, removed: !buf, trash: trashed });
+    log('session', s.id, 'reverted', file, trashed ? '-> ' + trashed : '');
+    return { ok: true, path: file, removed: !buf, trash: trashed };
+  } finally { s.rewinding = false; }
+}
+
+// Every tracked file back to how it was just before user message `id`.
+async function rewindTo(s, id, dryRun) {
+  if (typeof id !== 'string' || !UUID_RE.test(id)) throw new HttpError(400, 'id must be a message id');
+  if (dryRun) needAlive(s); else needIdle(s);
+  const dry = await s.controlP({ subtype: 'rewind_files', user_message_id: id, dry_run: true }, REWIND_TIMEOUT_MS);
+  if (!dry.canRewind) throw new HttpError(409, dry.error || 'no checkpoint for this message', { canRewind: false });
+  if (dryRun) return dry;
+  needIdle(s); // a message may have gone out while the preview ran
+  s.rewinding = true;
+  let r;
+  try { r = await s.controlP({ subtype: 'rewind_files', user_message_id: id }, REWIND_TIMEOUT_MS); } finally { s.rewinding = false; }
+  if (!r.canRewind) throw new HttpError(409, r.error || 'rewind failed', { canRewind: false });
+  const files = dry.filesChanged || [];
+  const p = promptIds(s).find((x) => x.id === id);
+  if (files.length) s.noteRewind(`"${p ? p.text.slice(0, 60) : id}" 요청 직전 상태로 파일 ${files.length}개 (${files.slice(0, 10).join(', ')}${files.length > 10 ? ' …' : ''})`);
+  s.lastChanges = null;
+  s.push({ kind: 'files_rewound', to: id, files: files.slice(0, 200), insertions: dry.insertions || 0, deletions: dry.deletions || 0 });
+  log('session', s.id, 'rewound files to', id, files.length);
+  return { ok: true, files, insertions: dry.insertions || 0, deletions: dry.deletions || 0 };
+}
+
+// ---------------------------------------------------------------- doctor (상태 점검)
+// One look at everything that tends to break on site: network, clock, Claude login,
+// plan limits, disk, memory, sessions, version. Each check: ok | warn | fail | info,
+// plus an optional fix the app offers as a button.
+
+const STARTED_AT = Date.now();
+
+function timed(p, ms, what) {
+  let t;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(what + ' timed out')), ms); })]).finally(() => clearTimeout(t));
+}
+
+async function netCheck() {
+  const t0 = Date.now();
+  try {
+    const r = await fetch('https://api.anthropic.com/', { method: 'HEAD', signal: AbortSignal.timeout(10000) });
+    return { ok: true, ms: Date.now() - t0, date: r.headers.get('date') };
+  } catch (e) {
+    return { ok: false, code: (e.cause && e.cause.code) || e.name, message: (e.cause && e.cause.message) || e.message };
+  }
+}
+
+function onPath(cmd) {
+  for (const d of (process.env.PATH || '').split(':')) {
+    if (!d) continue;
+    try { fs.accessSync(path.join(d, cmd), fs.constants.X_OK); return true; } catch { /* next */ }
+  }
+  return false;
+}
+
+function memAvailable() {
+  try {
+    const m = /MemAvailable:\s+(\d+)\s*kB/.exec(fs.readFileSync('/proc/meminfo', 'utf8'));
+    return m ? Number(m[1]) * 1024 : null;
+  } catch { return null; }
+}
+
+const fmtBytes = (n) => (n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : Math.round(n / 1048576) + ' MB');
+function fmtDuration(ms) {
+  const m = Math.floor(ms / 60000);
+  return m < 60 ? `${m}분` : m < 1440 ? `${Math.floor(m / 60)}시간 ${m % 60}분` : `${Math.floor(m / 1440)}일 ${Math.floor((m % 1440) / 60)}시간`;
+}
+
+async function doctor() {
+  const checks = [];
+  const add = (id, label, status, detail, fix) => checks.push({ id, label, status, detail: detail || '', fix: fix || null });
+  const [net, auth, upd, usage] = await Promise.allSettled([
+    netCheck(),
+    timed(authStatus(true), 35000, 'claude auth status'),
+    timed(updateCheck(), 15000, 'update check'),
+    timed(readUsage(), 15000, 'usage'),
+  ]);
+
+  add('bridge', '브리지', 'ok', `${VERSION} · 켜진 지 ${fmtDuration(Date.now() - STARTED_AT)} · Node ${process.version}`);
+
+  const n = net.value;
+  if (n && n.ok) add('net', '인터넷 (Claude 서버)', n.ms > 3000 ? 'warn' : 'ok', n.ms > 3000 ? `응답이 느립니다 (${n.ms} ms)` : `응답 ${n.ms} ms`);
+  else {
+    const c = String((n && n.code) || '');
+    const why = /ENOTFOUND|EAI_AGAIN/.test(c) ? '주소를 찾지 못했습니다. 와이파이·모바일 데이터·VPN을 확인하세요.'
+      : /ETIMEDOUT|Timeout|ABORT/i.test(c) ? '응답이 없습니다. 망이 막혀 있거나 매우 느립니다.'
+        : /CERT|SSL|TLS/i.test(c) ? '보안 연결에 실패했습니다. 휴대폰 시계나 회사 프록시를 확인하세요.'
+          : '연결하지 못했습니다.';
+    add('net', '인터넷 (Claude 서버)', 'fail', `${why} (${c || (n && n.message) || 'error'})`);
+  }
+
+  if (n && n.ok && n.date) {
+    const skew = Math.round((Date.now() - Date.parse(n.date)) / 1000);
+    if (Number.isFinite(skew) && Math.abs(skew) > 300) add('clock', '휴대폰 시계', 'warn', `서버보다 ${Math.round(Math.abs(skew) / 60)}분 ${skew > 0 ? '빠릅니다' : '느립니다'}. 로그인과 연결이 실패할 수 있습니다. 설정 > 날짜 및 시간에서 자동 설정을 켜세요.`);
+    else add('clock', '휴대폰 시계', 'ok', '서버 시간과 맞습니다');
+  }
+
+  if (CLAUDE_VERSION) add('cli', 'Claude Code', 'ok', CLAUDE_VERSION);
+  else add('cli', 'Claude Code', 'fail', 'claude 명령을 실행하지 못했습니다. 설치 명령을 다시 실행하세요.');
+
+  const a = auth.value;
+  if (a && a.loggedIn === true) add('auth', 'Claude 로그인', 'ok', [a.subscriptionType ? a.subscriptionType + ' 플랜' : null, a.authMethod].filter(Boolean).join(' · ') || '로그인됨');
+  else if (a && a.loggedIn === false) add('auth', 'Claude 로그인', 'fail', '로그인되어 있지 않습니다.', 'login');
+  else add('auth', 'Claude 로그인', 'warn', '확인하지 못했습니다: ' + ((a && a.error) || (auth.reason && auth.reason.message) || ''), 'login');
+
+  const u = usage.value && usage.value.data;
+  if (u && Array.isArray(u.limits) && u.limits.length) {
+    const top = u.limits.reduce((x, y) => ((y.percent || 0) > (x.percent || 0) ? y : x));
+    const pct = Math.round(top.percent || 0);
+    const when = top.resetsAt ? ` · ${new Date(top.resetsAt).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })} 초기화` : '';
+    const name = top.group === 'weekly' ? '주간' : top.group === 'session' ? '5시간' : String(top.kind || '').replace(/_/g, ' ');
+    add('usage', '사용 한도', pct >= 100 ? 'fail' : pct >= 80 ? 'warn' : 'ok', `${name} 한도 ${pct}% 사용${when}${usage.value.stale ? ' (지난번 확인 값)' : ''}`, pct >= 80 ? 'usage' : null);
+  } else add('usage', '사용 한도', 'info', '실행 중인 대화가 있어야 확인할 수 있습니다');
+
+  try {
+    const st = await fsp.statfs(os.homedir());
+    const free = st.bavail * st.bsize; const total = st.blocks * st.bsize;
+    add('disk', '저장 공간', free < 512 * 1048576 ? 'fail' : free < 2 * 1073741824 ? 'warn' : 'ok',
+      `${fmtBytes(free)} 남음 (전체 ${fmtBytes(total)})${free < 2 * 1073741824 ? '. 빌드·설치가 실패할 수 있습니다. 큰 파일이나 ~/.m2, ~/.npm 캐시를 정리하세요.' : ''}`);
+  } catch (e) { add('disk', '저장 공간', 'info', '확인하지 못했습니다: ' + e.message); }
+
+  const mem = memAvailable();
+  const lspN = lspServers.size;
+  if (mem != null) {
+    const low = mem < 400 * 1048576;
+    add('memory', '메모리', low ? 'warn' : 'ok',
+      `${fmtBytes(mem)} 여유${lspN ? ` · 언어 서버 ${lspN}개 실행 중` : ''}${low ? '. 부족하면 Android가 Termux를 종료할 수 있습니다.' : ''}`,
+      low && lspN ? 'lsp-stop' : null);
+  }
+
+  const live = [...sessions.values()].filter((x) => x.status !== 'exited');
+  const stuck = live.filter((x) => x.status === 'busy' && !x.pending.size && Date.now() - x.lastActivity > 20 * 60 * 1000);
+  const waiting = live.filter((x) => x.pending.size);
+  add('sessions', '대화', stuck.length ? 'warn' : 'ok',
+    `실행 중 ${live.length}개 / 최대 ${CONFIG.maxLiveSessions}개` + (waiting.length ? ` · 승인 대기 ${waiting.length}개` : '')
+    + (stuck.length ? ` · 20분 넘게 출력이 없는 대화 ${stuck.length}개 (중지 후 다시 요청해 보세요)` : ''), stuck.length || waiting.length ? 'sessions' : null);
+
+  const up = upd.value;
+  if (up && up.bridge) add('update', '업데이트', up.bridge.newer ? 'warn' : 'ok', up.bridge.newer ? `새 브리지 ${up.bridge.latest}가 있습니다` : `브리지 ${up.bridge.current} 최신`, up.bridge.newer ? 'update' : null);
+  else add('update', '업데이트', 'info', '확인하지 못했습니다' + (upd.reason ? ': ' + upd.reason.message : ''));
+
+  try { await fsp.mkdir(CONFIG.inbox, { recursive: true }); await fsp.access(CONFIG.inbox, fs.constants.W_OK); add('inbox', '받은 파일 폴더', 'ok', CONFIG.inbox); }
+  catch (e) { add('inbox', '받은 파일 폴더', 'warn', `${CONFIG.inbox}: ${e.code || e.message}`); }
+
+  const sd = ROOTS.includes('/sdcard') || ROOTS.some((r) => r.startsWith('/storage/'));
+  add('sdcard', '휴대폰 저장소 (/sdcard)', sd ? 'ok' : 'info', sd ? '파일 탭에서 열 수 있습니다' : '연결되어 있지 않습니다 (파일 탭에서 사진·다운로드 폴더를 볼 수 없음)');
+
+  const tools = ['git', 'svn', 'java', 'mvn', 'python3', 'ssh'];
+  const have = tools.filter(onPath);
+  add('tools', '개발 도구', 'info', `있음: ${have.join(', ') || '없음'}${have.length < tools.length ? ` · 없음: ${tools.filter((t) => !have.includes(t)).join(', ')}` : ''}`, 'tools');
+
+  return { at: Date.now(), checks };
+}
+
 // ---------------------------------------------------------------- router
 
 async function handle(req, res) {
@@ -1368,6 +1724,10 @@ async function handle(req, res) {
 
   // --- update (version.json of the install repo)
   if (method === 'GET' && url.pathname === '/api/update') return sendJson(res, 200, await updateCheck());
+
+  // --- app notifications (polled while the app is in the background) and the 상태 점검 sheet
+  if (method === 'GET' && url.pathname === '/api/attention') return sendJson(res, 200, attention());
+  if (method === 'GET' && url.pathname === '/api/doctor') return sendJson(res, 200, await doctor());
   if (method === 'POST' && url.pathname === '/api/update/bridge') return sendJson(res, 200, await updateBridge(Boolean((await readJson(req)).force)));
 
   // --- language servers (completion, hover, errors in the editor)
@@ -1437,6 +1797,10 @@ async function handle(req, res) {
     }
     if (parts[3] === 'permissions' && parts[4] && method === 'POST') { s.answer(parts[4], await readJson(req)); return sendJson(res, 200, { ok: true }); }
     if (parts[3] === 'interrupt' && method === 'POST') { s.interrupt(); return sendJson(res, 202, { ok: true }); }
+    if (parts[3] === 'changes' && parts.length === 4 && method === 'GET') return sendJson(res, 200, await sessionChanges(s));
+    if (parts[3] === 'changes' && parts[4] === 'file' && parts.length === 5 && method === 'GET') return sendJson(res, 200, await changeFile(s, url.searchParams.get('path')));
+    if (parts[3] === 'changes' && parts[4] === 'revert' && parts.length === 5 && method === 'POST') return sendJson(res, 200, await revertFile(s, (await readJson(req)).path));
+    if (parts[3] === 'rewind' && parts.length === 4 && method === 'POST') { const b = await readJson(req); return sendJson(res, 200, await rewindTo(s, b.id, Boolean(b.dryRun))); }
     if (parts[3] === 'procs' && parts.length === 4 && method === 'GET') return sendJson(res, 200, { procs: sessionProcs(s) });
     if (parts[3] === 'procs' && parts[4] === 'kill' && method === 'POST') {
       const n = killProcs(s);
@@ -2039,6 +2403,11 @@ function lspStatus() {
 async function handleLsp(method, name, b) {
   if (method === 'GET' && name === 'status') return lspStatus();
   if (method !== 'POST') throw new HttpError(404, 'not found');
+  if (name === 'stopall') { // 상태 점검: free memory
+    const all = [...lspServers.values()];
+    for (const s of all) s.stop();
+    return { stopped: all.length };
+  }
   if (name === 'close') {
     const file = await safePath(b.path).catch(() => null);
     if (file) for (const s of lspServers.values()) s.close(file);

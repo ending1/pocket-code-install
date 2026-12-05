@@ -419,6 +419,12 @@ function onEvent(e) {
     case 'permission_resolved': resolvePerm(e); tick(); break;
     case 'interrupt_sent': sys('중지 요청함'); break;
     case 'procs_killed': sys(`실행 중이던 명령 ${e.count}개를 종료했습니다`); pollProcs(); break;
+    case 'files_rewound':
+      sys(`↶ 파일 ${(e.files || []).length}개를 요청 전 상태로 되돌렸습니다 (다음 메시지에서 Claude에게 알립니다)`);
+      refreshOpenTabs(e.files || []); if (sheetKind === 'changes') loadChanges(); break;
+    case 'file_reverted':
+      sys(`↶ ${baseName(e.path)} ${e.removed ? '휴지통으로 옮김 (이 대화에서 새로 만든 파일)' : '대화 시작 전 내용으로 되돌림'}`);
+      refreshOpenTabs([e.path]); break;
     case 'exited':
       setStatus('exited');
       log().append(h('div', { class: 'sys' }, `세션 종료됨 (code ${e.code}) `,
@@ -476,6 +482,7 @@ async function connect(id) {
   state.lastSeq = 0; state.reconnectNoted = false; state.title = null;
   state.toolCards.clear(); state.permCards.clear();
   log().replaceChildren(); updateEmpty();
+  $('#btn-changes').classList.remove('hidden'); chg.data = null;
   setHeader('불러오는 중…', '');
   setStatus('starting');
   closeOverlays();
@@ -506,6 +513,7 @@ function startNew(cwd) {
   state.toolCards.clear(); state.permCards.clear();
   state.newCwd = cwd || state.newCwd || state.info.defaultCwd;
   log().replaceChildren();
+  $('#btn-changes').classList.add('hidden'); chg.data = null;
   setHeader('새 세션', '');
   $('#empty-cwd').textContent = state.newCwd;
   setStatus(null);
@@ -526,7 +534,7 @@ async function renderHistory(id) {
   if (!hist.found || !hist.items.length) { sys('이전 대화 기록이 없습니다'); return; }
   if (hist.total > hist.items.length) sys(`앞의 ${hist.total - hist.items.length}개 항목은 생략했습니다`);
   for (const it of hist.items) {
-    if (it.t === 'user') log().append(userBubble(it.text));
+    if (it.t === 'user') log().append(userBubble(it.text, { id: it.id }));
     else if (it.t === 'text') log().append(h('div', { class: 'msg assistant' }, renderMarkdown(it.text)));
     else if (it.t === 'tool_use') addToolCard({ id: it.id, name: it.name, input: it.input }, it.ts);
     else if (it.t === 'tool_result') addToolResult({ tool_use_id: it.toolUseId, content: it.text, is_error: it.isError }, it.ts);
@@ -746,7 +754,31 @@ function userBubble(text, e = {}) {
   const urls = e.attachId ? sentThumbs.get(e.attachId) : null;
   const pics = urls ? h('div', { class: 'msg-pics' }, ...urls.map((u) => h('img', { src: u, alt: '첨부 사진' })))
     : e.images ? h('div', { class: 'msg-pics-note' }, `📷 사진 ${e.images}장`) : null;
-  return h('div', { class: 'msg user' }, pics, text || null);
+  const el = h('div', { class: 'msg user' }, pics, text || null);
+  // A tap shows what can be done with the message: copy it, or put files back to before it.
+  if (e.id) el.onclick = () => { if (!String(window.getSelection ? window.getSelection() : '')) toggleMsgActs(el, e.id, text); };
+  return el;
+}
+
+function toggleMsgActs(el, id, text) {
+  const next = el.nextElementSibling;
+  const open = next && next.classList.contains('msg-acts');
+  for (const o of log().querySelectorAll('.msg-acts')) o.remove();
+  if (open) return;
+  el.after(h('div', { class: 'msg-acts' },
+    text ? h('button', { class: 'btn small', onclick: () => copyText(text) }, '복사') : null,
+    h('button', { class: 'btn small', onclick: (ev) => rewindAsk(id, text, ev.currentTarget) }, '↶ 이 요청 전으로 파일 되돌리기')));
+}
+
+function copyText(text) {
+  const done = () => toast('복사했습니다');
+  const fallback = () => { // WebViews without the clipboard API
+    const ta = h('textarea'); ta.style.position = 'fixed'; ta.style.opacity = '0'; // CSSOM: allowed by the page's CSP
+    ta.value = text; document.body.append(ta); ta.select();
+    try { document.execCommand('copy'); done(); } catch { toast('복사하지 못했습니다'); }
+    ta.remove();
+  };
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
 }
 
 function autosize() { const i = $('#input'); i.style.height = 'auto'; i.style.height = Math.min(i.scrollHeight, window.innerHeight * 0.4) + 'px'; }
@@ -930,6 +962,8 @@ function renderSheet() {
   else if (sheetKind === 'attach') el.replaceChildren(...attachSheet());
   else if (sheetKind === 'update') el.replaceChildren(...updateSheet());
   else if (sheetKind === 'lspinfo') el.replaceChildren(...lspInfoSheet());
+  else if (sheetKind === 'changes') el.replaceChildren(...changesSheet());
+  else if (sheetKind === 'doctor') el.replaceChildren(...doctorSheet());
 }
 
 let showMoreModels = false;
@@ -1318,6 +1352,226 @@ function updateSheet() {
   out.push(h('div', { class: 'sheet-note muted' }, 'apt나 개발 도구 설치 없이 브리지와 앱만 바꿉니다. 브리지를 먼저, 앱은 그다음에 업데이트하세요.'));
   return out;
 }
+
+// ------------------------------------------------------------------ changed files (±) and going back
+// From Claude Code's own file checkpoints (bridge: /changes, /rewind). Only files changed
+// with Claude's Edit/Write tools are known; shell commands are not tracked by the CLI.
+
+const chg = { data: null, sid: null, loading: false, err: '', busy: '' };
+const CHG_KO = { created: '새 파일', modified: '수정', deleted: '없어짐', unknown: '확인 불가' };
+
+function changeError(e) {
+  if (e.body && e.body.busy) return 'Claude가 작업 중입니다. 끝난 뒤 다시 해 주세요.';
+  if (e.body && e.body.notRunning) return '대화가 실행 중이 아닙니다. 이어가기 후 다시 해 주세요.';
+  if (e.body && e.body.unknown) return '이 대화 전의 사본이 없어 원래 상태를 알 수 없습니다. 직접 확인해 주세요.';
+  if (e.body && e.body.canRewind === false) return '이 요청 시점의 파일 기록이 없습니다 (이 기능이 생기기 전의 요청일 수 있습니다).';
+  if (e.status === 404) return '목록이 바뀌었습니다. 새로 고친 뒤 다시 해 주세요.';
+  return '실패: ' + e.message;
+}
+
+function refreshOpenTabs(paths) { for (const p of paths) { const t = tabFor(p); if (t) checkTab(t); } }
+
+async function loadChanges() {
+  const sid = state.sessionId;
+  if (!sid) return;
+  chg.loading = true; chg.err = ''; if (sheetKind === 'changes') renderSheet();
+  try { chg.data = await api('GET', `/api/sessions/${sid}/changes`); chg.sid = sid; }
+  catch (e) { chg.data = null; chg.err = changeError(e); }
+  finally { chg.loading = false; if (sheetKind === 'changes') renderSheet(); }
+}
+
+function changesSheet() {
+  const out = [h('div', { class: 'sheet-title' }, '이 대화에서 바뀐 파일',
+    h('button', { class: 'btn small', disabled: chg.loading, onclick: loadChanges }, chg.loading ? '불러오는 중…' : '새로 고침'))];
+  const d = chg.sid === state.sessionId ? chg.data : null;
+  if (chg.err) out.push(h('div', { class: 'sheet-note err' }, chg.err));
+  else if (!d) out.push(h('div', { class: 'sheet-note' }, '불러오는 중…'));
+  else if (!d.files.length) out.push(h('div', { class: 'sheet-note' }, 'Claude가 바꾼 파일이 없습니다.'));
+  else {
+    // The CLI counts lines for the rewind (what going back would add/remove): the other way round for "Claude changed".
+    out.push(h('div', { class: 'sheet-note' }, `${d.files.length}개 파일 · 줄 +${d.deletions} −${d.insertions} · 첫 요청 "${(d.since.text || '').slice(0, 30)}" 이후`));
+    for (const f of d.files) {
+      out.push(h('div', { class: 'svc-row chg-row' },
+        h('span', { class: 'chg-badge ' + f.status }, CHG_KO[f.status] || f.status),
+        h('div', { class: 'grow', onclick: () => openChange(f) }, h('div', { class: 'main' }, baseName(f.path)), h('div', { class: 'sub' }, f.path)),
+        h('button', { class: 'btn small', onclick: () => openChange(f) }, '비교'),
+        f.canRevert ? h('button', { class: 'btn small', disabled: Boolean(chg.busy), onclick: () => revertChange(f) }, chg.busy === f.path ? '…' : '되돌리기') : null));
+    }
+    out.push(h('div', { class: 'sheet-btns' },
+      h('button', { class: 'btn small danger', disabled: Boolean(chg.busy), onclick: () => rewindAsk(d.since.id, d.since.text) }, '전부 대화 시작 전으로')));
+  }
+  out.push(h('div', { class: 'sheet-note muted' }, 'Claude가 Edit·Write 도구로 바꾼 파일입니다. 명령(Bash)으로 바뀐 파일은 나오지 않습니다. 대화의 내 메시지를 누르면 그 요청 전으로 되돌릴 수도 있습니다. "확인 불가"는 대화 전 사본이 없는 파일이라 하나씩 되돌리기를 하지 않습니다.'));
+  return out;
+}
+
+async function openChange(f) {
+  const sid = state.sessionId;
+  closeSheet();
+  const key = 'sess-change:' + f.path;
+  const old = state.tabs.find((x) => x.changeKey === key);
+  if (old) closeTab(old, true);
+  const t = newTab(f.path, 'diff', '변경 ' + baseName(f.path));
+  t.changeKey = key;
+  t.el.append(h('div', { class: 'note' }, '불러오는 중…'));
+  openFiles(true); showViewer(); activateTab(t);
+  try { await loadCM(); } catch { /* plain fallback */ }
+  let r;
+  try { r = await api('GET', `/api/sessions/${sid}/changes/file?` + q({ path: f.path })); }
+  catch (e) { t.el.replaceChildren(h('div', { class: 'note' }, changeError(e))); return; }
+  if (r.outside) { t.el.replaceChildren(h('div', { class: 'note' }, '허용된 폴더 밖의 파일이라 여기서는 열 수 없습니다.')); return; }
+  if (r.binary || r.tooBig) { t.el.replaceChildren(h('div', { class: 'note' }, r.binary ? '바이너리 파일이라 비교할 수 없습니다.' : '파일이 커서(1 MB 넘음) 비교할 수 없습니다.')); return; }
+  t.title = `대화 시작 전 → 지금 · ${f.path}${r.created ? ' (새 파일)' : ''}${r.unknown ? ' (이전 사본 없음)' : ''}${r.after == null ? ' (지금은 없음)' : ''}`;
+  t.el.replaceChildren();
+  const host = h('div', { class: 'ed-host' }); t.el.append(host);
+  t.diff = makeDiff(host, r.before || '', r.after || '', f.path);
+  renderBar();
+}
+
+async function revertChange(f) {
+  const msg = f.status === 'created'
+    ? `${baseName(f.path)} 은(는) 이 대화에서 Claude가 새로 만든 파일입니다. 치울까요? (브리지 휴지통 ~/.pocket-bridge/trash 로 옮기며 30일 동안 보관합니다)`
+    : `${baseName(f.path)} 을(를) 이 대화를 시작하기 전 내용으로 되돌릴까요?`;
+  if (!confirm(`${msg}\n\n${f.path}\n\n다음 메시지에서 Claude에게 되돌린 사실을 알려 줍니다.`)) return;
+  chg.busy = f.path; renderSheet();
+  try { await api('POST', `/api/sessions/${state.sessionId}/changes/revert`, { path: f.path }); toast('되돌렸습니다'); }
+  catch (e) { toast(changeError(e)); }
+  finally { chg.busy = ''; await loadChanges(); }
+}
+
+async function rewindAsk(id, text, btn) {
+  if (!state.sessionId || state.status === 'exited') { toast('대화를 이어간 뒤에 되돌릴 수 있습니다'); return; }
+  const sid = state.sessionId;
+  if (btn) btn.disabled = true;
+  try {
+    const d = await api('POST', `/api/sessions/${sid}/rewind`, { id, dryRun: true });
+    const files = d.filesChanged || [];
+    if (!files.length) { toast('이 요청 뒤로 바뀐 파일이 없습니다'); return; }
+    const list = files.slice(0, 8).map((f) => '· ' + shortPath(f)).join('\n') + (files.length > 8 ? `\n… 외 ${files.length - 8}개` : '');
+    if (!confirm(`"${String(text || '').slice(0, 40)}" 요청 직전 상태로 파일 ${files.length}개를 되돌립니다 (그 뒤로 바뀐 줄 +${d.deletions || 0} −${d.insertions || 0}).\n\n${list}\n\n대화 내용은 그대로 남고, 다음 메시지에서 Claude에게 되돌린 사실을 알려 줍니다. 명령(Bash)으로 바뀐 파일은 되돌리지 않습니다.\n\n계속할까요?`)) return;
+    const r = await api('POST', `/api/sessions/${sid}/rewind`, { id });
+    toast(`파일 ${r.files.length}개를 되돌렸습니다`);
+    for (const o of log().querySelectorAll('.msg-acts')) o.remove();
+  } catch (e) { toast(changeError(e)); }
+  finally { if (btn) btn.disabled = false; }
+}
+
+// ------------------------------------------------------------------ 상태 점검
+// The bridge checks network, clock, login, limits, disk, memory, sessions and version;
+// the app adds what only Android knows (notifications, battery optimisation).
+
+const doc = { data: null, running: false, err: '', at: 0 };
+const DOC_DOT = { ok: 'ok', warn: 'warn', fail: 'bad', info: 'off' };
+const DOC_ICON = { ok: '✅', warn: '⚠️', fail: '❌', info: 'ℹ️' };
+const FIX_LABEL = { login: '로그인', update: '업데이트', usage: '사용량', 'lsp-stop': '언어 서버 끄기', sessions: '대화 보기', tools: '도구 관리',
+  'n-notif': '켜기', 'n-batt-app': '제외하기', 'n-batt-termux': '설정 열기' };
+
+function nativeHealth() { try { return JSON.parse((NATIVE && NATIVE.healthInfo && NATIVE.healthInfo()) || 'null'); } catch { return null; } }
+
+function nativeChecks() {
+  const n = nativeHealth();
+  if (!n) return [];
+  const out = [{ id: 'n-notif', label: '알림', status: n.notifications ? 'ok' : 'warn',
+    detail: n.notifications ? '다른 앱을 쓰는 동안에도 승인 요청과 작업 완료를 알려 줍니다' : '꺼져 있습니다. 다른 앱을 쓰는 동안 승인 요청을 놓칠 수 있습니다.', fix: n.notifications ? null : 'n-notif' },
+  { id: 'n-batt-app', label: '배터리 최적화 (Pocket Code)', status: n.batteryApp ? 'ok' : 'warn',
+    detail: n.batteryApp ? '제외됨' : '최적화 대상이면 화면이 꺼진 동안 알림이 늦거나 오지 않을 수 있습니다.', fix: n.batteryApp ? null : 'n-batt-app' }];
+  if (n.batteryTermux != null) {
+    out.push({ id: 'n-batt-termux', label: '배터리 최적화 (Termux)', status: n.batteryTermux ? 'ok' : 'warn',
+      detail: n.batteryTermux ? '제외됨' : '최적화 대상이면 Android가 Termux(브리지·Claude)를 멈출 수 있습니다. Termux를 "제한 없음"으로 두세요.', fix: n.batteryTermux ? null : 'n-batt-termux' });
+  }
+  out.push({ id: 'n-app', label: '앱', status: 'info', detail: `Pocket Code ${n.app || '?'} · Android ${n.android || '?'}${n.termux ? ' · Termux ' + n.termux : ''}` });
+  return out;
+}
+
+function doctorAll() { return [...nativeChecks(), ...((doc.data && doc.data.checks) || [])]; }
+
+function renderDoctorMini() {
+  if (!doc.data) return;
+  const all = doctorAll();
+  const bad = all.filter((c) => c.status === 'fail').length; const warn = all.filter((c) => c.status === 'warn').length;
+  $('#doctor-mini').textContent = bad ? `문제 ${bad}` : warn ? `주의 ${warn}` : '정상';
+  $('#btn-doctor').classList.toggle('new', bad + warn > 0);
+}
+
+async function runDoctor() {
+  if (doc.running) return;
+  doc.running = true; doc.err = ''; if (sheetKind === 'doctor') renderSheet();
+  try { doc.data = await api('GET', '/api/doctor'); doc.at = Date.now(); }
+  catch (e) { doc.err = '브리지에 물어보지 못했습니다: ' + e.message; }
+  finally { doc.running = false; renderDoctorMini(); if (sheetKind === 'doctor') renderSheet(); }
+}
+
+function doctorFixAvailable(f) {
+  if (f.startsWith('n-')) return Boolean(NATIVE && NATIVE.fixSetting);
+  if (f === 'tools') return Boolean(NATIVE && NATIVE.openTools);
+  return Boolean(FIX_LABEL[f]);
+}
+
+async function doctorFix(f) {
+  switch (f) {
+    case 'login': openAccount(); break;
+    case 'update': closeSheet(); $('#btn-update').click(); break;
+    case 'usage': openSheet('usage', $('#btn-usage')); fetchUsage(); break;
+    case 'sessions': closeSheet(); openDrawer(true); refreshSessions(); break;
+    case 'tools': NATIVE.openTools(); break;
+    case 'lsp-stop':
+      try { const r = await api('POST', '/api/lsp/stopall', {}); toast(`언어 서버 ${r.stopped}개를 껐습니다`); } catch (e) { toast(e.message); }
+      runDoctor(); break;
+    case 'n-notif': NATIVE.fixSetting('notifications'); break;
+    case 'n-batt-app': NATIVE.fixSetting('battery-app'); break;
+    case 'n-batt-termux': NATIVE.fixSetting('battery-termux'); break;
+    default: break;
+  }
+}
+
+async function restartBridgeAsk() {
+  let busy = [];
+  try { busy = (await api('GET', '/api/sessions')).sessions.filter((s) => s.status === 'busy' || (s.pendingPermissions || []).length); } catch { /* ask anyway */ }
+  if (!confirm((busy.length ? `작업 중인 대화가 ${busy.length}개 있습니다. ` : '') + '브리지를 다시 시작할까요? 실행 중인 대화는 끊기지만, 내용은 남아 있어 이어가기로 계속할 수 있습니다.')) return;
+  closeSheet();
+  NATIVE.restartBridge(); // the app reloads the page when the bridge is back
+}
+
+function copyDoctor() {
+  const lines = doctorAll().map((c) => `${DOC_ICON[c.status] || ''} ${c.label}: ${c.detail}`);
+  copyText(`Pocket Code 상태 점검 (${new Date(doc.at || Date.now()).toLocaleString('ko-KR')})\n` + lines.join('\n'));
+}
+
+function doctorSheet() {
+  const out = [h('div', { class: 'sheet-title' }, '상태 점검', h('span', { class: 'title-btns' },
+    h('button', { class: 'btn small', disabled: doc.running || !doc.data, onclick: copyDoctor }, '복사'),
+    h('button', { class: 'btn small', disabled: doc.running, onclick: runDoctor }, doc.running ? '점검 중…' : '다시 점검')))];
+  if (doc.err) out.push(h('div', { class: 'sheet-note err' }, doc.err));
+  if (!doc.data && doc.running) out.push(h('div', { class: 'sheet-note' }, '휴대폰과 브리지를 점검하는 중… (길면 30초)'));
+  const all = doctorAll();
+  if (doc.data) {
+    const bad = all.filter((c) => c.status === 'fail').length; const warn = all.filter((c) => c.status === 'warn').length;
+    out.push(h('div', { class: 'doc-sum ' + (bad ? 'bad' : warn ? 'warn' : 'ok') },
+      bad ? `문제 ${bad}개${warn ? `, 주의 ${warn}개` : ''}가 있습니다. 오른쪽 버튼이 있는 것부터 고쳐 보세요.` : warn ? `주의할 점이 ${warn}개 있습니다.` : '모두 정상입니다.'));
+  }
+  const order = { fail: 0, warn: 1, ok: 2, info: 3 };
+  for (const c of [...all].sort((a, b) => order[a.status] - order[b.status])) {
+    const can = c.fix && doctorFixAvailable(c.fix);
+    out.push(h('div', { class: 'svc-row doc-row' },
+      h('span', { class: 'svc-dot ' + (DOC_DOT[c.status] || 'off') }),
+      h('div', { class: 'grow' }, h('div', { class: 'main' }, c.label), h('div', { class: 'sub' + (c.status === 'fail' ? ' err' : '') }, c.detail)),
+      can ? h('button', { class: 'btn small' + (c.status === 'fail' ? ' primary' : ''), onclick: () => doctorFix(c.fix) }, FIX_LABEL[c.fix]) : null));
+  }
+  if (NATIVE && NATIVE.restartBridge) {
+    out.push(h('div', { class: 'sheet-sep' }), h('div', { class: 'sheet-btns' }, h('button', { class: 'btn small', onclick: restartBridgeAsk }, '브리지 다시 시작')),
+      h('div', { class: 'sheet-note muted' }, '대화가 응답하지 않거나 화면이 이상할 때 써 보세요. 브리지가 아예 꺼지면 앱이 처음 화면에서 다시 켜 줍니다.'));
+  }
+  if (doc.at) out.push(h('div', { class: 'sheet-note muted' }, `점검 시각 ${fmtClock(new Date(doc.at))} · "복사"로 결과를 다른 사람에게 보낼 수 있습니다`));
+  return out;
+}
+
+// From the app: a tapped notification opens its session; settings changed outside the page.
+window.pocketOpenSession = function (id) {
+  if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) return;
+  if (!state.info) { state.pendingOpen = id; return; } // the page is still starting: start() opens it
+  closeOverlays();
+  if (id !== state.sessionId) connect(id);
+};
+window.pocketHealthChanged = function () { renderDoctorMini(); if (sheetKind === 'doctor') renderSheet(); };
 
 function accountSheet() {
   const a = state.auth;
@@ -2715,6 +2969,7 @@ async function start() {
   if (Date.now() - Number(load('pocketUpdateAt') || 0) > 12 * 3600 * 1000) setTimeout(() => checkUpdate(true), 8000);
   // Not signed in yet (a fresh install): show the sign-in sheet first.
   fetchAuth().then(() => { if (state.auth && state.auth.loggedIn === false && !sheetKind) openAccount(); });
+  if (state.pendingOpen) { const id = state.pendingOpen; state.pendingOpen = null; connect(id); return; } // a tapped notification
   const last = load('pocketSession');
   if (last) {
     const s = await api('GET', '/api/sessions/' + last).catch(() => null);
@@ -2738,6 +2993,8 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && state.info) fetchUsage();
   // Back from the browser after signing in: look at once.
   if (!document.hidden && state.auth && (LOGIN_ACTIVE.has(state.auth.login.state) || sheetKind === 'account')) fetchAuth(true);
+  // Back from Android settings (notifications, battery): show the new state.
+  if (!document.hidden) window.pocketHealthChanged();
 });
 $('#btn-keepon').onclick = () => {
   keepOn.enabled = !keepOn.enabled;
@@ -2835,6 +3092,8 @@ $('#btn-mcp').onclick = () => { closeOverlays(); mcpPendingRetries = 0; openShee
 function openAccount() { closeOverlays(); authShown = ''; openSheet('account', $('#btn-account')); fetchAuth(); }
 $('#btn-account').onclick = openAccount;
 $('#btn-update').onclick = () => { closeOverlays(); upd.note = ''; openSheet('update', $('#btn-update')); checkUpdate(false); };
+$('#btn-doctor').onclick = () => { closeOverlays(); openSheet('doctor', $('#btn-doctor')); runDoctor(); };
+$('#btn-changes').onclick = (e) => { if (sheetKind === 'changes') { closeSheet(); return; } openSheet('changes', e.currentTarget); loadChanges(); };
 $('#sheet-scrim').onclick = closeSheet;
 window.addEventListener('resize', placeSheet);
 
