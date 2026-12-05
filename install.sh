@@ -232,9 +232,13 @@ for f in server.js ctl.js pocket-bridge.sh ui/index.html ui/app.css ui/app.js ui
   curl -fsSL --retry 3 -o "$WORK/pb/$f" "$BASE/bridge/$f" >>"$LOG" 2>&1 || fail "브리지 파일 내려받기 ($f)"
 done
 ok "브리지 파일 내려받음"
-proot-distro login ubuntu --bind "$WORK/pb:/mnt/pb" -- bash -c '
+proot-distro login ubuntu --bind "$WORK/pb:/mnt/pb" -- env PB_BASE="$BASE" bash -c '
 set -e
 mkdir -p /root/pocket-bridge/ui /root/.claude /root/pocket-inbox
+mkdir -p -m 700 /root/.pocket-bridge
+# The update menu downloads from the same place this install came from.
+if [ "$PB_BASE" = "https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main" ]; then rm -f /root/.pocket-bridge/update-base
+else echo "$PB_BASE" > /root/.pocket-bridge/update-base; fi
 cp /mnt/pb/server.js /mnt/pb/ctl.js /root/pocket-bridge/
 cp /mnt/pb/ui/* /root/pocket-bridge/ui/
 [ -f /root/.claude/CLAUDE.md ] || cp /mnt/pb/claude-env/CLAUDE.md /root/.claude/CLAUDE.md

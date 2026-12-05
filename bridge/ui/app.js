@@ -927,6 +927,7 @@ function renderSheet() {
   else if (sheetKind === 'edmore') el.replaceChildren(...edMoreSheet());
   else if (sheetKind === 'hits') el.replaceChildren(...hitsSheet());
   else if (sheetKind === 'attach') el.replaceChildren(...attachSheet());
+  else if (sheetKind === 'update') el.replaceChildren(...updateSheet());
 }
 
 let showMoreModels = false;
@@ -1229,6 +1230,91 @@ async function loginCancel() {
   authSeq++; loginWanted = false; loginCode = '';
   try { await api('POST', '/api/auth/cancel'); } catch { /* the next read shows the state */ }
   fetchAuth(true);
+}
+
+// ------------------------------------------------------------------ update
+// Bridge (server + screens) and app only: no apt, no tools. The bridge downloads its
+// new files from the install repo (version.json, hashed); the app restarts it through
+// Termux. The app downloads its own APK and the system installer asks the user.
+
+const upd = { info: null, checking: false, busy: '', note: '' };
+function appVer() { try { return JSON.parse((NATIVE && NATIVE.appVersion && NATIVE.appVersion()) || 'null'); } catch { return null; } }
+function updState() {
+  const i = upd.info; const a = appVer();
+  return {
+    bridge: Boolean(i && i.bridge.newer),
+    app: Boolean(i && i.app && a && i.app.versionCode > a.versionCode),
+    appUnknown: Boolean(NATIVE && !a), // an app older than 0.5.0 cannot tell its version
+  };
+}
+function renderUpdateMini() {
+  const u = updState();
+  const el = $('#update-mini');
+  el.textContent = u.bridge || u.app ? '새 버전' : upd.info ? '최신' : '';
+  $('#btn-update').classList.toggle('new', u.bridge || u.app);
+}
+async function checkUpdate(quiet) {
+  if (upd.checking) return;
+  upd.checking = true; if (sheetKind === 'update') renderSheet();
+  try { upd.info = await api('GET', '/api/update'); store('pocketUpdateAt', String(Date.now())); upd.note = ''; }
+  catch (e) { if (!quiet) upd.note = '확인하지 못했습니다: ' + e.message; }
+  finally { upd.checking = false; renderUpdateMini(); if (sheetKind === 'update') renderSheet(); }
+}
+async function updateBridgeNow() {
+  let live = [];
+  try { live = (await api('GET', '/api/sessions')).sessions.filter((s) => s.status !== 'exited'); } catch { /* ask anyway */ }
+  const busy = live.filter((s) => s.status === 'busy' || (s.pendingPermissions || []).length);
+  if (busy.length && !confirm(`작업 중인 세션이 ${busy.length}개 있습니다. 브리지를 다시 시작하면 끊깁니다. 계속할까요?`)) return;
+  upd.busy = 'bridge'; upd.note = '브리지 파일을 내려받는 중…'; renderSheet();
+  try {
+    const r = await api('POST', '/api/update/bridge', {});
+    if (!r.updated) { upd.note = '이미 최신입니다'; return; }
+    if (NATIVE && NATIVE.restartBridge) {
+      upd.note = `브리지 ${r.version} 설치됨. 다시 시작합니다…`; renderSheet();
+      setTimeout(() => NATIVE.restartBridge(), 600); // the app reloads the page when the bridge is back
+    } else {
+      upd.note = `브리지 ${r.version} 설치됨. Termux에서 pocket-bridge restart 를 실행하면 적용됩니다.`;
+    }
+  } catch (e) { upd.note = '업데이트 실패: ' + e.message; }
+  finally { if (upd.busy === 'bridge') upd.busy = ''; renderSheet(); }
+}
+function updateAppNow() {
+  const i = upd.info;
+  if (!i || !i.app) return;
+  if (NATIVE && NATIVE.updateApp) {
+    upd.busy = 'app'; upd.note = '앱을 내려받는 중…'; renderSheet();
+    NATIVE.updateApp(i.app.url, i.app.sha256);
+  } else if (NATIVE) {
+    // Apps before 0.5.0: the link opens in the phone's browser, which downloads the APK.
+    upd.note = '브라우저에서 내려받은 PocketCode.apk 를 눌러 설치하세요.'; renderSheet();
+    location.assign(i.app.url);
+  } else {
+    upd.note = '휴대폰에서 설치 페이지의 PocketCode.apk 를 받으세요.'; renderSheet();
+  }
+}
+window.pocketOnAppUpdate = function (r) {
+  upd.note = r.message || '';
+  if (r.state !== 'confirm') upd.busy = '';
+  if (sheetKind === 'update') renderSheet(); else if (r.message) toast(r.message);
+};
+function updateSheet() {
+  const i = upd.info; const u = updState(); const a = appVer();
+  const out = [h('div', { class: 'sheet-title' }, '업데이트',
+    h('button', { class: 'btn small', disabled: upd.checking || Boolean(upd.busy), onclick: () => checkUpdate(false) }, upd.checking ? '확인 중…' : '다시 확인'))];
+  if (!i) { out.push(h('div', { class: 'sheet-note' }, upd.note || (upd.checking ? '최신 버전을 확인하는 중…' : ''))); return out; }
+  const row = (name, cur, latest, newer, onclick, busy, extra) => h('div', { class: 'svc-row' },
+    h('span', { class: 'svc-dot ' + (newer ? 'warn' : 'ok') }),
+    h('div', { class: 'grow' }, h('div', { class: 'main' }, name),
+      h('div', { class: 'sub' }, newer ? `${cur} → ${latest}` : `${cur} · 최신`, extra ? ' · ' + extra : '')),
+    newer ? h('button', { class: 'btn small primary', disabled: Boolean(upd.busy), onclick }, busy ? '진행 중…' : '업데이트') : null);
+  out.push(row('브리지 (서버·화면)', i.bridge.current, i.bridge.latest, u.bridge, updateBridgeNow, upd.busy === 'bridge', u.bridge ? '다시 시작함' : ''));
+  if (NATIVE && i.app) {
+    if (u.appUnknown) out.push(row('앱', '버전 확인 불가', i.app.versionName, true, updateAppNow, upd.busy === 'app', '브라우저로 받기'));
+    else out.push(row('앱', a.versionName, i.app.versionName, u.app, updateAppNow, upd.busy === 'app'));
+  }
+  if (upd.note) out.push(h('div', { class: 'sheet-note' }, upd.note));
+  out.push(h('div', { class: 'sheet-note muted' }, 'apt나 개발 도구 설치 없이 브리지와 앱만 바꿉니다. 브리지를 먼저, 앱은 그다음에 업데이트하세요.'));
+  return out;
 }
 
 function accountSheet() {
@@ -2494,6 +2580,8 @@ async function start() {
   $('#root-select').replaceChildren(...state.info.roots.map((r) => h('option', { value: r }, r)));
   loadModels();
   fetchUsage();
+  // A quiet look for a newer version at most twice a day; the drawer row shows "새 버전".
+  if (Date.now() - Number(load('pocketUpdateAt') || 0) > 12 * 3600 * 1000) setTimeout(() => checkUpdate(true), 8000);
   // Not signed in yet (a fresh install): show the sign-in sheet first.
   fetchAuth().then(() => { if (state.auth && state.auth.loggedIn === false && !sheetKind) openAccount(); });
   const last = load('pocketSession');
@@ -2566,6 +2654,7 @@ $('#btn-usage-row').onclick = () => { closeOverlays(); openSheet('usage', $('#bt
 $('#btn-mcp').onclick = () => { closeOverlays(); mcpPendingRetries = 0; openSheet('mcp', $('#btn-mcp')); fetchMcp(); };
 function openAccount() { closeOverlays(); authShown = ''; openSheet('account', $('#btn-account')); fetchAuth(); }
 $('#btn-account').onclick = openAccount;
+$('#btn-update').onclick = () => { closeOverlays(); upd.note = ''; openSheet('update', $('#btn-update')); checkUpdate(false); };
 $('#sheet-scrim').onclick = closeSheet;
 window.addEventListener('resize', placeSheet);
 

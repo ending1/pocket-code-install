@@ -1,0 +1,15 @@
+{
+  "bridge": "0.14.0",
+  "app": { "versionCode": 11, "versionName": "0.5.0", "file": "PocketCode.apk", "sha256": "8b157cc9a7a06b63f5c0285ad86a8f8575068661e12da6168fcce6a70281d800" },
+  "files": {
+    "server.js": "fe0bc0a72e73a9cc94a93f4a20d64c7ec3d2d64f7922250f8fc183c8fe5e261a",
+    "ctl.js": "4a113939eb7eaf2efc270a33b609335f7bf8a098e3f5d2e2fcf0d73663e5dc0d",
+    "pocket-bridge.sh": "2bec80d0ebe883f175de12b7d047ae11a87d806570b6b6bf5f3c39c59b808c23",
+    "ui/index.html": "5e9ff74a2ba01a6b66c171e7eb2e6527df831700f14595e4979be2aa445c3f77",
+    "ui/app.css": "edfb923a1fe0a449d0ecd86763eb5620ae17fd402edf7a8a0b016457ed7d4a15",
+    "ui/app.js": "0f27f71a443f907acbf976ac7a72088cc30e26138304ed198f45649742377e42",
+    "ui/cm.js": "247af1566932df4a39b3b595726ed691bd5fb64645a611350806a92bbdb7da20",
+    "ui/term.js": "393be35c4016259cccb1ec1ccead2798dc5fb582e4668457953c9349d30f36be",
+    "ui/xterm.css": "854a7c0fb70e8b1a083c16797ab827299fb18744f5ad34f227b48337e33293c6"
+  }
+}

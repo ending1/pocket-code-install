@@ -1,6 +1,6 @@
 #!/data/data/com.termux/files/usr/bin/sh
 # pocket-bridge launcher (runs on the Termux side, starts the bridge inside proot Ubuntu)
-# usage: pocket-bridge start|stop|restart|status|token|log
+# usage: pocket-bridge start|stop|restart|status|update|token|log
 PORT=${POCKET_PORT:-8765}
 # Fixed path: callers do not always set HOME (e.g. `run-as`), and the log must not move.
 LOG="${POCKET_LOG:-/data/data/com.termux/files/home/.pocket-bridge.log}"
@@ -50,7 +50,18 @@ case "${1:-start}" in
     if health && ours; then echo running
     elif health; then echo "port $PORT used by another program"; exit 1
     else echo stopped; exit 1; fi ;;
+  update)
+    # Bridge only (server, screens, this launcher), from the install repo; no apt, no tools.
+    # The app itself: Pocket Code > left menu > 업데이트 (or the APK on the install page).
+    health || start >/dev/null || { echo "bridge is not running and did not start"; exit 1; }
+    out=$(ctl update ${2:-}); rc=$?
+    echo "$out"
+    case $rc in
+      0) echo "restarting the bridge"; stop; sleep 2; start ;;
+      3) echo "already the latest version (pocket-bridge update --force reinstalls it)" ;;
+      *) exit 1 ;;
+    esac ;;
   token) proot-distro login ubuntu -- cat /root/.pocket-bridge/token ;;
   log) tail -50 "$LOG" ;;
-  *) echo "usage: pocket-bridge start|stop|restart|status|token|log"; exit 2 ;;
+  *) echo "usage: pocket-bridge start|stop|restart|status|update|token|log"; exit 2 ;;
 esac

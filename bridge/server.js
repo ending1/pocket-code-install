@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.13.1';
+const VERSION = '0.14.0';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -1366,6 +1366,10 @@ async function handle(req, res) {
     });
   }
 
+  // --- update (version.json of the install repo)
+  if (method === 'GET' && url.pathname === '/api/update') return sendJson(res, 200, await updateCheck());
+  if (method === 'POST' && url.pathname === '/api/update/bridge') return sendJson(res, 200, await updateBridge(Boolean((await readJson(req)).force)));
+
   // --- shutdown (pocket-bridge stop, for a bridge its pgrep cannot see: one started
   // through adb run-as lives in another security context than the Termux app)
   if (method === 'POST' && url.pathname === '/api/shutdown') {
@@ -1528,6 +1532,143 @@ const server = http.createServer((req, res) => {
     else res.end();
   });
 });
+
+// ---------------------------------------------------------------- self update
+// The install repo carries version.json: the bridge version, every bridge file with
+// its sha256, and the APK. "Update" downloads the listed files, checks each hash
+// (and that the JavaScript parses), then puts them in place. The new code runs after
+// a restart, which the app (or `pocket-bridge update`) does through Termux.
+
+const UPDATE_DEFAULT_BASE = 'https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main';
+const TERMUX_BIN = '/data/data/com.termux/files/usr/bin'; // bound into proot at the same path
+// Allowed manifest entries, so a manifest can never name a path outside the bridge.
+const UPDATE_FILE_RE = /^(server\.js|ctl\.js|pocket-bridge\.sh|ui\/[a-z0-9][a-z0-9._-]*)$/;
+let updating = false;
+
+// The file hashes come from the same server as the files, so the connection itself
+// must be trusted: https, or plain http only to this device (a local test server).
+const UPDATE_BASE_RE = /^(https:\/\/[^\s/]+|http:\/\/(127\.0\.0\.1|localhost)(:\d+)?)(\/[^\s]*)?$/;
+function updateBase() {
+  const pick = (b) => (b && UPDATE_BASE_RE.test(b.trim()) ? b.trim().replace(/\/+$/, '') : null);
+  const env = process.env.POCKET_UPDATE_BASE;
+  if (env) return pick(env) || UPDATE_DEFAULT_BASE;
+  try { // written by install.sh when it ran from another address
+    const b = pick(fs.readFileSync(path.join(CONFIG.stateDir, 'update-base'), 'utf8'));
+    if (b) return b;
+  } catch { /* default */ }
+  return UPDATE_DEFAULT_BASE;
+}
+
+function versionNewer(a, b) { // a > b, both like 0.13.1
+  const pa = String(a).split('.').map(Number); const pb = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0; const y = pb[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+}
+
+async function fetchUpdate(rel, asText) {
+  let r;
+  try {
+    r = await fetch(`${updateBase()}/${rel}?t=${Date.now()}`, { signal: AbortSignal.timeout(30000), headers: { 'Cache-Control': 'no-cache' } });
+  } catch (e) {
+    throw new HttpError(502, `${rel}: cannot download (${e.cause?.code || e.name || e.message}); check the internet connection`);
+  }
+  if (!r.ok) throw new HttpError(502, `${rel}: HTTP ${r.status}`);
+  return asText ? r.text() : Buffer.from(await r.arrayBuffer());
+}
+
+async function fetchManifest() {
+  let m;
+  try { m = JSON.parse(await fetchUpdate('version.json', true)); } catch (e) {
+    throw e instanceof HttpError ? e : new HttpError(502, 'version.json: ' + e.message);
+  }
+  if (!m || typeof m.bridge !== 'string' || !/^\d+(\.\d+){1,3}$/.test(m.bridge) || !m.files || typeof m.files !== 'object') {
+    throw new HttpError(502, 'version.json: unexpected content');
+  }
+  return m;
+}
+
+async function updateCheck() {
+  const m = await fetchManifest();
+  const app = m.app && typeof m.app === 'object' ? m.app : null;
+  return {
+    base: updateBase(),
+    bridge: { current: VERSION, latest: m.bridge, newer: versionNewer(m.bridge, VERSION) },
+    app: app ? { versionCode: Number(app.versionCode) || 0, versionName: String(app.versionName || ''),
+      url: `${updateBase()}/${String(app.file || 'PocketCode.apk').replace(/^\/+/, '')}`, sha256: String(app.sha256 || '') } : null,
+  };
+}
+
+function updateTarget(name) {
+  if (name === 'pocket-bridge.sh') return fs.existsSync(TERMUX_BIN) ? path.join(TERMUX_BIN, 'pocket-bridge') : null;
+  return path.join(__dirname, name);
+}
+
+async function updateBridge(force) {
+  if (updating) throw new HttpError(409, 'an update is already running');
+  updating = true;
+  const stage = path.join(CONFIG.stateDir, 'update-stage');
+  try {
+    const m = await fetchManifest();
+    if (!force && !versionNewer(m.bridge, VERSION)) return { ok: true, updated: false, version: VERSION };
+    if (versionNewer(VERSION, m.bridge)) throw new HttpError(409, `the update source has an older bridge (${m.bridge}); not going back from ${VERSION}`);
+    const names = Object.keys(m.files);
+    if (!names.includes('server.js')) throw new HttpError(502, 'version.json lists no server.js');
+    for (const n of names) {
+      if (!UPDATE_FILE_RE.test(n) || !/^[0-9a-f]{64}$/.test(String(m.files[n]))) throw new HttpError(502, 'version.json: bad entry ' + n);
+    }
+    // 1. download everything into a staging folder, checking each hash
+    await fsp.rm(stage, { recursive: true, force: true });
+    for (const n of names) {
+      const buf = await fetchUpdate('bridge/' + n);
+      const got = crypto.createHash('sha256').update(buf).digest('hex');
+      if (got !== m.files[n]) throw new HttpError(502, `${n}: checksum mismatch (download damaged or the repo changed meanwhile; try again)`);
+      await fsp.mkdir(path.dirname(path.join(stage, n)), { recursive: true });
+      await fsp.writeFile(path.join(stage, n), buf);
+    }
+    // 2. the new JavaScript must at least parse
+    for (const n of names.filter((x) => /^[^/]+\.js$/.test(x))) {
+      await new Promise((resolve, reject) => execFile(process.execPath, ['--check', path.join(stage, n)], { timeout: 60000 },
+        (err, _o, se) => (err ? reject(new HttpError(502, `${n} does not parse: ${String(se).split('\n').find((l) => l.trim()) || err.message}`)) : resolve())));
+    }
+    // 3. copy each file next to its target (nothing changes yet if this fails, e.g. disk full)
+    const items = [];
+    try {
+      for (const n of names) {
+        const dest = updateTarget(n);
+        if (!dest) continue; // no Termux here (a PC test setup): leave the launcher alone
+        await fsp.mkdir(path.dirname(dest), { recursive: true });
+        const it = { n, dest, tmp: dest + '.update-tmp', bak: dest + '.update-bak', had: fs.existsSync(dest), moved: false };
+        items.push(it);
+        await fsp.copyFile(path.join(stage, n), it.tmp);
+        if (n === 'pocket-bridge.sh') await fsp.chmod(it.tmp, 0o755);
+        if (it.had) await fsp.copyFile(dest, it.bak);
+      }
+      // 4. rename them over the targets; on any failure put the old files back
+      for (const it of items) { await fsp.rename(it.tmp, it.dest); it.moved = true; }
+    } catch (e) {
+      for (const it of items) {
+        if (it.moved) {
+          await (it.had ? fsp.rename(it.bak, it.dest) : fsp.rm(it.dest, { force: true })).catch((e2) => log('update: restore failed', it.dest, e2.message));
+        }
+      }
+      throw new HttpError(500, 'install failed, old files kept: ' + e.message);
+    } finally {
+      for (const it of items) {
+        await fsp.rm(it.tmp, { force: true }).catch(() => {});
+        await fsp.rm(it.bak, { force: true }).catch(() => {});
+      }
+    }
+    const done = items.map((it) => it.n);
+    log('update: installed bridge', m.bridge, 'files:', done.join(' '));
+    return { ok: true, updated: true, version: m.bridge, files: done, restartNeeded: true };
+  } finally {
+    updating = false;
+    fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
+  }
+}
 
 function shutdown() {
   log('shutting down');

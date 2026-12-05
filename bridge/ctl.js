@@ -46,5 +46,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     }
     console.log('still running'); process.exit(4);
   }
-  console.log('usage: node ctl.js check|stop'); process.exit(64);
+  if (cmd === 'update') { // pocket-bridge update: the running bridge downloads and installs the new files
+    if (!o) { console.log(o === null ? 'bridge not running' : 'port used by another program'); process.exit(o === null ? 1 : 2); }
+    let r; let j = {};
+    try {
+      r = await fetch(`${base}/api/update/bridge`, { method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force: process.argv[3] === '--force' }), signal: AbortSignal.timeout(300000) });
+      j = await r.json().catch(() => ({}));
+    } catch (e) { console.log('update failed: ' + e.message); process.exit(5); }
+    if (!r.ok) { console.log('update failed: ' + (j.error || 'HTTP ' + r.status)); process.exit(5); }
+    console.log(j.updated ? 'installed ' + j.version : 'up to date ' + j.version);
+    process.exit(j.updated ? 0 : 3);
+  }
+  console.log('usage: node ctl.js check|stop|update [--force]'); process.exit(64);
 })();

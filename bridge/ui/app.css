@@ -394,3 +394,4 @@ body.wide .sym-row:hover { background: var(--panel2); }
 .msg-pics-note { color: var(--muted); font-size: 12.5px; margin-bottom: 4px; }
 .msg.user .msg-pics:last-child, .msg.user .msg-pics-note:last-child { margin-bottom: 0; }
 body.wide .att-tile:hover, body.wide .add-btn:hover { background: var(--panel3); }
+.foot-row.new .muted { color: var(--accent); font-weight: 600; }
