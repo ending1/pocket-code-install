@@ -143,6 +143,11 @@ body.drawer-open #drawer { transform: none; }
 .send { flex: none; width: 34px; height: 34px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-text);
   font-size: 18px; font-weight: 700; line-height: 1; }
 .send:disabled { background: var(--panel3); color: var(--muted); }
+.mic { flex: none; width: 34px; height: 34px; padding: 6px; border: 0; border-radius: 50%; background: none; color: var(--muted); }
+.mic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.mic:active { background: var(--panel3); }
+.mic.on { background: var(--err); color: #fff; animation: mic-pulse 1.2s ease-in-out infinite; }
+@keyframes mic-pulse { 50% { box-shadow: 0 0 0 6px rgba(224, 93, 93, .25); } }
 .ring { flex: none; width: 30px; height: 30px; padding: 3px; border: 0; background: none; border-radius: 50%; }
 .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); }
 .ring-bg { fill: none; stroke: var(--panel3); stroke-width: 4; }

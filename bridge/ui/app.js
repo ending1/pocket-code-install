@@ -581,6 +581,7 @@ async function send() {
   let text = input.value.trim();
   if ((!text && !attach.items.length) || sending) return;
   if (attach.busy) { toast('사진을 준비하는 중입니다. 잠시 후 다시 보내 주세요.'); return; }
+  if (voice.on) voiceEnd(true); // what is in the box is what gets sent
   sending = true; $('#btn-send').disabled = true;
   try {
     if (!state.sessionId) await newSession(state.newCwd || currentCwd());
@@ -2762,6 +2763,55 @@ $('#composer').addEventListener('drop', (e) => {
   e.preventDefault(); addAttachments(e.dataTransfer.files);
 });
 $('#input').addEventListener('input', autosize);
+
+// Voice input (app only): Android's speech recognizer fills the message box; nothing
+// is sent until the user taps send, so a misheard word can be fixed first.
+const voice = { on: false, base: '', ok: false };
+try { voice.ok = Boolean(NATIVE && NATIVE.voiceAvailable && NATIVE.voiceAvailable()); } catch { voice.ok = false; }
+$('#btn-mic').classList.toggle('hidden', !voice.ok);
+function voiceJoin(t) {
+  const b = voice.base;
+  if (!t) return b;
+  return !b ? t : /\n$/.test(b) ? b + t : b.replace(/\s*$/, ' ') + t;
+}
+function voiceUi(on) {
+  voice.on = on;
+  clearTimeout(voice.guard);
+  // Never stuck on "listening": a recognizer that goes quiet is dropped after a minute.
+  if (on) voice.guard = setTimeout(() => { if (voice.on) { voiceEnd(true); toast('음성 인식이 응답하지 않아 멈췄습니다.'); } }, 60000);
+  $('#btn-mic').classList.toggle('on', on);
+  $('#input').placeholder = on ? '듣는 중… 말을 마치면 잠시 멈추세요' : 'Claude에게 요청…';
+}
+function voiceEnd(cancel) {
+  if (cancel) { NATIVE.voiceCancel(); voiceUi(false); return; }
+  NATIVE.voiceStop();
+  // The final text normally follows within a second or two; the app gives up after 5 s.
+  clearTimeout(voice.guard);
+  voice.guard = setTimeout(() => { if (voice.on) voiceEnd(true); }, 8000);
+}
+$('#btn-mic').onclick = () => {
+  if (voice.on) { voiceEnd(false); return; }
+  voice.base = $('#input').value;
+  voiceUi(true);
+  NATIVE.voiceStart();
+};
+window.pocketOnVoice = function (r) {
+  const input = $('#input');
+  // Only a tap turns listening on: a late message after cancel or reload must not.
+  if (r.state === 'listening' || r.state === 'processing' || !voice.on) return;
+  if (r.state === 'partial') { input.value = voiceJoin(r.text); autosize(); return; }
+  if (r.state === 'final') {
+    // An empty final after partial text keeps what was shown.
+    if (r.text) { input.value = voiceJoin(r.text); autosize(); }
+    voiceUi(false);
+    if (input.value === voice.base) toast('알아듣지 못했습니다. 다시 말해 주세요.');
+    return;
+  }
+  // error / end: keep what was typed before, drop half-heard words
+  input.value = voice.base; autosize();
+  voiceUi(false);
+  if (r.message) toast(r.message);
+};
 // Ctrl+Enter always sends. On wide screens (physical keyboard, e.g. DeX) plain Enter
 // sends and Shift+Enter adds a line; on the phone Enter stays a new line.
 // isComposing: Enter that finishes a Korean IME syllable must not send.

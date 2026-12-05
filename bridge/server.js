@@ -21,7 +21,7 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.15.0';
+const VERSION = '0.15.1';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
