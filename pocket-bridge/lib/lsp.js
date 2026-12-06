@@ -38,6 +38,11 @@ function findJava21() {
   return javaForLsp;
 }
 
+// Extra JDT LS bundles: the Java debugger's (debug.js sets this). A server started
+// before they were there is restarted when debugging starts (javaServerFor).
+let javaBundles = () => [];
+function setJavaBundles(fn) { javaBundles = fn; }
+
 function jdtlsLauncher() {
   try {
     const f = fs.readdirSync(path.join(LSP_DIR, 'jdtls', 'plugins')).find((x) => /^org\.eclipse\.equinox\.launcher_.*\.jar$/.test(x));
@@ -76,10 +81,13 @@ const LSP_LANGS = {
         '-Djdk.xml.maxGeneralEntitySizeLimit=0', '-Djdk.xml.totalEntitySizeLimit=0',
         '-Xms64m', '-Xmx' + (process.env.POCKET_LSP_JAVA_MEM || '1g'), '-XX:+UseSerialGC',
         '--add-modules=ALL-SYSTEM', '--add-opens', 'java.base/java.util=ALL-UNNAMED', '--add-opens', 'java.base/java.lang=ALL-UNNAMED',
-        '-jar', jdtlsLauncher(), '-data', data]];
+        // A writable OSGi area of its own (the shared config_linux stays read-only): without it
+        // every server writes into jdtls/configuration, and the debugger's bundles installed
+        // there by one server break in another.
+        '-jar', jdtlsLauncher(), '-configuration', data + '-config', '-data', data]];
     },
     // Gradle import would download Gradle itself on the phone; Maven projects work.
-    init: () => ({ settings: { java: { import: { gradle: { enabled: false } }, maven: { downloadSources: false }, autobuild: { enabled: true } } } }),
+    init: (srv) => ({ ...(srv.bundles.length ? { bundles: srv.bundles } : {}), settings: { java: { import: { gradle: { enabled: false } }, maven: { downloadSources: false }, autobuild: { enabled: true } } } }),
     languageId: () => 'java',
   },
 };
@@ -137,6 +145,10 @@ class LspServer {
     this.err = '';
     this.buf = Buffer.alloc(0);
     this.chunks = []; this.chunkBytes = 0; this.want = 0; // bytes still missing for the message being read
+    this.bundles = lang === 'java' ? javaBundles() : [];
+    this.pins = 0; // a debug session uses this server: not stopped for idleness or for another one
+    this.serviceReady = false; this.readyWaiters = new Set(); // JDT LS: project import finished
+    this.startedAt = Date.now();
   }
 
   start() {
@@ -152,7 +164,7 @@ class LspServer {
     this.ready = this.request('initialize', {
       processId: process.pid, rootUri, rootPath: this.root,
       workspaceFolders: this.root ? [{ uri: rootUri, name: path.basename(this.root) }] : [],
-      initializationOptions: this.def.init ? this.def.init() : undefined,
+      initializationOptions: this.def.init ? this.def.init(this) : undefined,
       capabilities: {
         general: { positionEncodings: ['utf-16'] },
         workspace: { configuration: true, workspaceFolders: true },
@@ -238,6 +250,10 @@ class LspServer {
       this.send({ id: m.id, result });
       return;
     }
+    if (m.method === 'language/status' && m.params && m.params.type === 'ServiceReady') {
+      this.serviceReady = true;
+      for (const w of this.readyWaiters) w();
+    }
     if (m.method === 'textDocument/publishDiagnostics' && m.params) {
       // Marks computed for an older text would land on the wrong places: drop them.
       const doc = this.docs.get(m.params.uri);
@@ -256,6 +272,7 @@ class LspServer {
     this.state = 'exited';
     for (const p of this.pending.values()) { clearTimeout(p.t); p.reject(new HttpError(503, `${this.def.name} language server stopped`)); }
     this.pending.clear();
+    for (const w of this.readyWaiters) w();
     if (lspServers.get(this.key) === this) lspServers.delete(this.key);
   }
 
@@ -297,6 +314,57 @@ class LspServer {
     this.notify('textDocument/didClose', { textDocument: { uri } });
   }
 
+  // Files changed on disk (saved by the editor, edited by Claude, svn update) are not
+  // seen by JDT LS on its own: tell it (workspace/didChangeWatchedFiles) before a build.
+  // The first time every source file is named (unchanged ones cost nothing), then only
+  // what changed since. JDT LS takes them in a while later (a job): returns the .java
+  // files that really changed, so the caller can wait for their classes.
+  async refreshFiles() {
+    if (!this.root) return [];
+    const now = new Map();
+    const SKIP = /^(\.|node_modules$|target$|build$|bin$|out$)/;
+    const walk = async (dir, depth) => {
+      if (depth > 25 || now.size >= 20000) return;
+      let ents = [];
+      try { ents = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return; }
+      // One folder's files at once (a phone's storage is slow one by one).
+      const files = ents.filter((e) => e.isFile() && (/\.java$/.test(e.name) || e.name === 'pom.xml')).slice(0, 20000 - now.size).map((e) => path.join(dir, e.name));
+      for (let i = 0; i < files.length; i += 64) {
+        const part = files.slice(i, i + 64);
+        const st = await Promise.all(part.map((f) => fs.promises.stat(f).catch(() => null)));
+        part.forEach((f, k) => { if (st[k]) now.set(f, st[k].mtimeMs); });
+      }
+      for (const e of ents) {
+        if (now.size >= 20000) return;
+        if (e.isDirectory() && !SKIP.test(e.name)) await walk(path.join(dir, e.name), depth + 1);
+      }
+    };
+    await walk(this.root, 0);
+    const before = this.fileStamps;
+    const changes = []; const touched = [];
+    const uri = (f) => require('url').pathToFileURL(f).href;
+    for (const [f, t] of now) {
+      if (before && before.has(f) && before.get(f) === t) continue;
+      changes.push({ uri: uri(f), type: before && !before.has(f) ? 1 : 2 });
+      if (/\.java$/.test(f) && (before || t > this.startedAt)) touched.push(f);
+    }
+    if (before) for (const f of before.keys()) if (!now.has(f)) changes.push({ uri: uri(f), type: 3 });
+    this.fileStamps = now;
+    if (changes.length) this.notify('workspace/didChangeWatchedFiles', { changes });
+    return touched;
+  }
+
+  // JDT LS answers 'initialize' before it has imported the project; its commands
+  // (main classes, class path) need the import done. true when it is.
+  waitServiceReady(ms) {
+    if (this.serviceReady || this.state === 'exited') return Promise.resolve(this.serviceReady);
+    return new Promise((resolve) => {
+      const done = () => { clearTimeout(t); this.readyWaiters.delete(done); resolve(this.serviceReady); };
+      const t = setTimeout(done, ms);
+      this.readyWaiters.add(done);
+    });
+  }
+
   waitDiagnostics(uri, ms) {
     if (this.diags.has(uri)) return Promise.resolve();
     return new Promise((resolve) => {
@@ -310,11 +378,11 @@ class LspServer {
 
 setInterval(() => {
   const now = Date.now();
-  for (const s of [...lspServers.values()]) if (now - s.lastUsed > LSP_IDLE_MS) { log('lsp: idle, stopping', s.lang); s.stop(); }
+  for (const s of [...lspServers.values()]) if (!s.pins && now - s.lastUsed > LSP_IDLE_MS) { log('lsp: idle, stopping', s.lang); s.stop(); }
 }, 60000).unref();
 
 // The server for a file (started if needed). null when that language has no server here.
-async function lspFor(p, { start = true } = {}) {
+async function lspFor(p, { start = true, force = false } = {}) {
   const file = await safePath(p);
   const lang = lspLangFor(file);
   if (!lang || !LSP_LANGS[lang].installed()) return { file, lang, srv: null };
@@ -331,12 +399,15 @@ async function lspFor(p, { start = true } = {}) {
     // LSP_BUSY_MS is not stopped for another project: two open projects would keep
     // killing each other's slow start. The newcomer waits instead ("busy").
     const now = Date.now();
+    // A server a debug session uses is never stopped for another.
     const all = [...lspServers.values()];
     const victims = lang === 'java' ? all.filter((s) => s.lang === 'java') : [];
-    const rest = all.filter((s) => !victims.includes(s))
+    const rest = all.filter((s) => !victims.includes(s) && !s.pins)
       .sort((x, y) => (x.lang === 'java') - (y.lang === 'java') || x.lastUsed - y.lastUsed);
-    while (rest.length >= LSP_MAX) victims.push(rest.shift()); // what stays leaves room for the new one
-    if (victims.some((s) => s.lang === 'java' && now - s.lastUsed < LSP_BUSY_MS)) return { file, lang, srv: null, busy: true };
+    const room = LSP_MAX - all.filter((s) => s.pins && !victims.includes(s)).length;
+    while (rest.length && rest.length >= room) victims.push(rest.shift()); // what stays leaves room for the new one
+    // force: the user asked for this one (debugging), so a recently used one makes way.
+    if (victims.some((s) => s.pins || (!force && s.lang === 'java' && now - s.lastUsed < LSP_BUSY_MS))) return { file, lang, srv: null, busy: true };
     lspFailed.delete(key);
     for (const s of victims) s.stop();
     srv = new LspServer(lang, root);
@@ -376,8 +447,8 @@ function lspStatus() {
 async function handleLsp(method, name, b) {
   if (method === 'GET' && name === 'status') return lspStatus();
   if (method !== 'POST') throw new HttpError(404, 'not found');
-  if (name === 'stopall') { // 상태 점검: free memory
-    const all = [...lspServers.values()];
+  if (name === 'stopall') { // 상태 점검: free memory (not a server being debugged with)
+    const all = [...lspServers.values()].filter((s) => !s.pins);
     for (const s of all) s.stop();
     return { stopped: all.length };
   }
@@ -462,5 +533,35 @@ async function handleLsp(method, name, b) {
   throw new HttpError(404, 'not found');
 }
 
+// The Java server of a file's project, for the debugger: started if needed, restarted
+// if it was started before the debugger's bundles were installed. Not yet ready.
+async function javaServerFor(file) {
+  if (!LSP_LANGS.java.installed()) throw new HttpError(409, 'Java 언어 서버가 없습니다. 개발 도구 관리에서 Java 코드 도우미(javals)를 먼저 설치하세요.', { missing: 'javals' });
+  const root = await lspRootFor('java', file);
+  if (!root) throw new HttpError(400, 'Java 프로젝트 폴더를 찾지 못했습니다 (홈 폴더 바로 아래 파일은 프로젝트 폴더에 넣으세요)');
+  const key = 'java\0' + root;
+  const want = javaBundles();
+  let srv = lspServers.get(key);
+  if (srv && want.some((b) => !srv.bundles.includes(b))) {
+    if (srv.pins) throw new HttpError(409, '이 프로젝트의 Java 언어 서버를 다른 디버그 세션이 쓰고 있습니다');
+    log('lsp: restarting for the debugger', root);
+    const old = srv.proc;
+    srv.stop();
+    // The new one uses the same -data folder (workspace lock): wait for the old one to go.
+    if (old && old.exitCode == null && old.signalCode == null) {
+      await new Promise((resolve) => { old.once('exit', resolve); setTimeout(resolve, 6000).unref(); });
+    }
+  }
+  const r = await lspFor(file, { force: true });
+  if (r.busy) throw new HttpError(409, '다른 프로젝트를 디버깅하고 있습니다. 그 디버깅을 끝낸 뒤 시작하세요.');
+  if (!r.srv) throw new HttpError(409, 'Java 언어 서버를 시작하지 못했습니다');
+  return r.srv;
+}
+
+module.exports.LSP_DIR = LSP_DIR;
+module.exports.findJava21 = findJava21;
+module.exports.javaInstalled = () => LSP_LANGS.java.installed();
 module.exports.handleLsp = handleLsp;
+module.exports.javaServerFor = javaServerFor;
+module.exports.setJavaBundles = setJavaBundles;
 module.exports.lspServers = lspServers;

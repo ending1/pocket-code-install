@@ -154,6 +154,14 @@ async function doctor() {
         d.installed ? `js-debug ${d.jsDebug} · node ${d.node}${d.warn ? ` · ${d.warn}` : ''}` : `없음 (${d.reason}). .js/.ts 파일 편집기 ⋯ > 디버그 실행에서 받을 수 있습니다${d.warn ? ` · ${d.warn}` : ''}`);
     }
   }
+  {
+    const d = await Debug.checkJava().catch((e) => ({ installed: false, javals: false, reason: e.message }));
+    if (d.javals) {
+      const jdks = (d.jdks || []).map((j) => j.version).join(', ');
+      add('debug-java', '디버거 (Java)', d.installed ? 'ok' : 'info',
+        d.installed ? `java-debug ${d.plugin} · JDK ${jdks || '없음'}` : `없음 (${d.reason}). .java 파일 편집기 ⋯ > 디버그 실행에서 받을 수 있습니다`);
+    }
+  }
 
   return { at: Date.now(), checks };
 }

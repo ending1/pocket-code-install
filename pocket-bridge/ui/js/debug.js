@@ -1,4 +1,4 @@
-// Pocket Code web UI: The debugger (Python, JavaScript/TypeScript): breakpoints, the debug bar,
+// Pocket Code web UI: The debugger (Python, JavaScript/TypeScript, Java): breakpoints, the debug bar,
 // variables, watch expressions, the debug console, call stack, output, and the state for a chat message.
 // One of several classic scripts (ui/js/, order in index.html) sharing one global scope.
 'use strict';
@@ -10,10 +10,10 @@
 // shows the debug bar under the editor, opens the file where the program stopped and
 // fills the debug sheet (variables / console / call stack / output).
 
-const DEBUG_FILE_RE = /\.(py|js|mjs|cjs|ts|mts|cts)$/i;
+const DEBUG_FILE_RE = /\.(py|js|mjs|cjs|ts|mts|cts|java)$/i;
 const debuggable = (p) => DEBUG_FILE_RE.test(p || '');
-const dbgLang = (p) => (/\.py$/i.test(p || '') ? 'python' : 'node');
-const DBG_LANG_NAME = { python: 'Python', node: 'JavaScript/TypeScript' };
+const dbgLang = (p) => (/\.py$/i.test(p || '') ? 'python' : /\.java$/i.test(p || '') ? 'java' : 'node');
+const DBG_LANG_NAME = { python: 'Python', node: 'JavaScript/TypeScript', java: 'Java' };
 const BP_KEY = 'pocketBreakpoints';
 const DBG_CFG_KEY = 'pocketDebugConfig';
 const DBG_WATCH_KEY = 'pocketDebugWatch';
@@ -121,8 +121,8 @@ function dbgResolve(base, p) {
 
 let dbgStartFile = null;
 function openDebugStart(t) {
-  if (!t || !debuggable(t.path)) { toast('Python(.py), JavaScript(.js), TypeScript(.ts) 파일을 디버깅할 수 있습니다'); return; }
-  dbgStartFile = t.path; dbg.startNote = null;
+  if (!t || !debuggable(t.path)) { toast('Python(.py), JavaScript(.js), TypeScript(.ts), Java(.java) 파일을 디버깅할 수 있습니다'); return; }
+  dbgStartFile = t.path; dbg.startNote = null; dbg.startMains = null; dbg.buildErrors = false; dbg.javaMode = null; dbg.javaDraft = null;
   if (!dbg.status) refreshDebugStatus();
   openSheet('dbgstart');
 }
@@ -134,6 +134,7 @@ async function refreshDebugStatus() {
 function dbgStartSheet() {
   const p = dbgStartFile;
   const lang = dbgLang(p);
+  if (lang === 'java') return dbgJavaStartSheet(p);
   const isTs = /\.(ts|mts|cts)$/i.test(p);
   const cfg = dbgConfigFor(p) || { args: '', cwd: '', stopOnEntry: false, run: '' };
   const t = tabFor(p);
@@ -191,6 +192,108 @@ function dbgStartSheet() {
     },
   }, dbg.busy ? '시작하는 중…' : '▶ 디버그 시작')));
   return out;
+}
+
+// Java: run a main class (the file's, or one picked), on a chosen JDK; or attach to a
+// JVM that listens for a debugger (JDWP), on this phone or another machine.
+function dbgJavaStartSheet(p) {
+  const cfg = dbg.javaDraft || dbgConfigFor(p) || { mode: 'run', args: '', cwd: '', stopOnEntry: false, mainClass: '', jdk: '', vmArgs: '', host: '127.0.0.1', port: '5005' };
+  const t = tabFor(p);
+  const out = [h('div', { class: 'sheet-title' }, '디버그 실행', h('span', { class: 'muted' }, 'Java'))];
+  out.push(h('div', { class: 'sheet-note dbg-file' }, p));
+  const st = dbg.status;
+  const ls = st && !st.error ? st.java : null;
+  if (!st) { out.push(h('div', { class: 'sheet-note' }, '디버거 확인 중…')); return out; }
+  if (st.error) { out.push(h('div', { class: 'sheet-note' }, '확인하지 못했습니다: ' + st.error)); return out; }
+  if (!ls) { out.push(h('div', { class: 'sheet-note' }, '브리지가 Java 디버거를 모릅니다. 브리지를 업데이트하세요.')); return out; }
+  if (!ls.javals) {
+    out.push(h('div', { class: 'sheet-note' }, 'Java 디버거는 Java 코드 도우미(언어 서버) 안에서 돕니다. 왼쪽 메뉴 > 개발 도구 관리에서 "Java 코드 도우미"를 먼저 추가하세요.'));
+    return out;
+  }
+  if (!ls.jdks || !ls.jdks.length) { out.push(h('div', { class: 'sheet-note' }, 'JDK가 없습니다. 개발 도구 관리에서 JDK 8이나 21을 추가하세요.')); return out; }
+  if (!ls.installed && !ls.plugin) {
+    out.push(h('div', { class: 'sheet-note' }, `Java 디버거(Microsoft java-debug ${st.javaDebug})가 아직 없습니다. 한 번만 받으면 됩니다 (약 3.5MB).`));
+    out.push(h('div', { class: 'dbg-actions' }, h('button', {
+      class: 'btn primary', disabled: dbg.installing, onclick: async () => {
+        dbg.installing = true; renderSheet();
+        try { const r = await api('POST', '/api/debug/install', { lang: 'java' }); dbg.status = { ...dbg.status, ...r }; toast('Java 디버거를 설치했습니다'); }
+        catch (e) { toast('설치 실패: ' + e.message); }
+        dbg.installing = false; if (sheetKind === 'dbgstart') renderSheet();
+      },
+    }, dbg.installing ? '받는 중…' : '디버거 받기')));
+    return out;
+  }
+  const input = (ph, v, type) => h('input', { type: type || 'text', class: 'sheet-input', placeholder: ph, value: v || '', autocapitalize: 'off', spellcheck: 'false' });
+  const mode = dbg.javaMode || cfg.mode || 'run';
+  // What was typed stays when switching between the two.
+  const setMode = (m) => { if (read) dbg.javaDraft = read(); dbg.javaMode = m; dbg.startNote = null; renderSheet(); };
+  out.push(h('div', { class: 'seg' },
+    h('button', { class: mode === 'run' ? 'sel' : '', onclick: () => setMode('run') }, '실행'),
+    h('button', { class: mode === 'attach' ? 'sel' : '', onclick: () => setMode('attach') }, '포트로 붙기')));
+  let read;
+  if (mode === 'attach') {
+    const host = input('호스트 (예: 127.0.0.1, 192.168.0.10)', cfg.host || '127.0.0.1');
+    const port = input('포트 (예: 5005)', cfg.port || '5005', 'number');
+    out.push(h('div', { class: 'sheet-label' }, '호스트'), host, h('div', { class: 'sheet-label' }, '포트'), port,
+      h('div', { class: 'sheet-note' }, '디버거를 기다리는 JVM에 붙습니다. 이 폰의 JVM은 이렇게 띄워 둡니다: java -agentlib:jdwp=transport=dt_socket,server=y,suspend=n,address=127.0.0.1:5005 … (다른 컴퓨터의 JVM이면 address=*:5005, JDK 8은 address=5005). 소스는 이 프로젝트에서 클래스 이름으로 찾습니다. 연결을 끊어도 그 JVM은 계속 돌아갑니다.'),
+      h('div', { class: 'sheet-note warn-text' }, '중단점에 멈추면 그 서버의 해당 스레드가 멈춥니다. 운영 서버에는 쓰지 마세요. 127.0.0.1로 연 디버그 포트도 폰의 다른 앱은 접속할 수 있으니, 다 쓰면 그 JVM을 끝내세요.'));
+    read = () => ({ ...cfg, mode, host: host.value.trim(), port: port.value.trim() });
+  } else {
+    const jdkSel = h('select', { class: 'sheet-input' }, ...ls.jdks.map((j) => {
+      const o = h('option', { value: j.java }, `JDK ${j.version}${j.java === ls.default ? ' (기본)' : ''}${j.release !== String(j.version) ? ' · ' + j.release : ''}`);
+      if (j.java === (cfg.jdk && ls.jdks.some((x) => x.java === cfg.jdk) ? cfg.jdk : ls.default)) o.selected = true;
+      return o;
+    }));
+    let main;
+    if (dbg.startMains && dbg.startMains.length) {
+      main = h('select', { class: 'sheet-input' }, ...dbg.startMains.map((m) => {
+        const o = h('option', { value: m.mainClass }, m.mainClass); if (m.mainClass === cfg.mainClass) o.selected = true; return o;
+      }));
+    } else main = input('비우면 이 파일의 클래스 (예: com.example.Main)', cfg.mainClass);
+    const args = input('인자 (예: --verbose input.txt)', cfg.args);
+    const vm = input('JVM 옵션 (예: -Xmx256m -Dprofile=dev)', cfg.vmArgs);
+    const cwd = input('작업 폴더 (비우면 프로젝트 폴더)', cfg.cwd);
+    const entry = h('input', { type: 'checkbox' }); entry.checked = Boolean(cfg.stopOnEntry);
+    out.push(h('div', { class: 'sheet-label' }, 'main 클래스'), main, h('div', { class: 'sheet-label' }, 'JDK'), jdkSel,
+      h('div', { class: 'sheet-label' }, '인자'), args, h('div', { class: 'sheet-label' }, 'JVM 옵션'), vm,
+      h('div', { class: 'sheet-label' }, '작업 폴더'), cwd, h('label', { class: 'dbg-check' }, entry, 'main 첫 줄에서 멈추기'));
+    if (t && t.dirty) out.push(h('div', { class: 'sheet-note warn-text' }, '저장하지 않은 편집이 있습니다. 디버거는 저장된 파일을 빌드해 실행합니다.'));
+    read = () => ({ ...cfg, mode, mainClass: main.value.trim(), jdk: jdkSel.value, args: args.value.trim(), vmArgs: vm.value.trim(), cwd: cwd.value.trim(), stopOnEntry: entry.checked });
+  }
+  const n = bpAll().filter((b) => /\.java$/i.test(b.path)).reduce((a, b) => a + b.lines.length, 0);
+  out.push(h('div', { class: 'sheet-note' }, n ? `Java 파일의 중단점 ${n}개` : '중단점이 없습니다. 줄 번호를 누르면 중단점이 생깁니다.'));
+  out.push(h('div', { class: 'sheet-note' }, 'Java 언어 서버가 프로젝트를 처음 읽을 때는 시작에 몇 분 걸릴 수 있습니다 (Maven 플러그인 내려받기 포함).'));
+  if (dbgLive()) out.push(h('div', { class: 'sheet-note' }, '지금 디버깅 중인 프로그램은 끝내고 새로 시작합니다.'));
+  if (dbg.startNote) out.push(h('div', { class: 'sheet-note warn-text' }, dbg.startNote));
+  const go = (force) => { const c = read(); dbgConfigSave(p, c); startDebugJava(p, c, force); };
+  out.push(h('div', { class: 'dbg-actions' },
+    h('button', { class: 'btn primary', disabled: dbg.busy, onclick: () => go(false) }, dbg.busy ? (mode === 'attach' ? '연결하는 중…' : '시작하는 중…') : mode === 'attach' ? '▶ 붙기' : '▶ 디버그 시작'),
+    dbg.buildErrors && mode === 'run' ? h('button', { class: 'btn', disabled: dbg.busy, onclick: () => go(true) }, '그래도 시작') : null));
+  return out;
+}
+
+async function startDebugJava(p, c, force) {
+  if (dbg.busy) return;
+  dbg.busy = true; dbg.startNote = null; dbg.buildErrors = false; renderSheet();
+  const body = { lang: 'java', program: p, breakpoints: bpAll(), replace: dbgLive() };
+  if (c.mode === 'attach') body.attach = { host: c.host, port: Number(c.port) };
+  else {
+    Object.assign(body, { args: splitArgs(c.args), stopOnEntry: c.stopOnEntry, jdk: c.jdk || undefined, vmArgs: c.vmArgs || undefined, mainClass: c.mainClass || undefined, force: Boolean(force) });
+    if (c.cwd) body.cwd = dbgResolve(p, c.cwd);
+  }
+  try {
+    const r = await api('POST', '/api/debug', body);
+    dbg.startMains = null;
+    closeSheet();
+    attachDebug(r, true);
+  } catch (e) {
+    dbg.startNote = e.message;
+    if (e.body && Array.isArray(e.body.mains)) dbg.startMains = e.body.mains;
+    if (e.body && e.body.buildErrors) dbg.buildErrors = true;
+    if (e.body && e.body.missing) refreshDebugStatus();
+  }
+  dbg.busy = false;
+  if (sheetKind === 'dbgstart') renderSheet();
 }
 
 async function startDebug(p, c) {
@@ -419,7 +522,7 @@ function renderDebugBar() {
   const stopped = s.state === 'stopped'; const running = s.state === 'running' || s.state === 'starting';
   const where = stopped && s.stop ? `${s.stop.text || '멈춤'} · ${baseName(s.stop.path || '')}${s.stop.line ? ':' + s.stop.line : ''}` : '';
   const text = s.state === 'starting' ? '시작하는 중…' : running ? '실행 중' : stopped ? where
-    : s.byUser ? '중지함' : s.error ? '끝남 · ' + s.error : `끝남${s.exitCode != null ? ' · 코드 ' + s.exitCode : ''}`;
+    : s.byUser ? (s.attach ? '연결 끊음' : '중지함') : s.error ? '끝남 · ' + s.error : `끝남${s.exitCode != null ? ' · 코드 ' + s.exitCode : ''}`;
   const btn = (label, title, fn, on) => h('button', { class: 'icon-btn', title, disabled: !on, onclick: fn }, label);
   bar.className = 'dbg-bar ' + s.state;
   bar.replaceChildren(
@@ -433,7 +536,7 @@ function renderDebugBar() {
         btn('⤓', '안으로 (F11)', () => debugCommand('stepIn'), stopped),
         btn('⤒', '밖으로 (Shift+F11)', () => debugCommand('stepOut'), stopped),
         btn('⏸', '일시 정지', () => debugCommand('pause'), s.state === 'running'),
-        btn('■', '중지 (Shift+F5)', () => debugCommand('stop'), true)]));
+        btn('■', s.attach ? '연결 끊기 (프로그램은 계속 돎)' : '중지 (Shift+F5)', () => debugCommand('stop'), true)]));
 }
 
 // ---- the debug sheet: variables / call stack / output
@@ -446,7 +549,8 @@ function debugSheet() {
   const steps = s.state === 'ended' ? null : h('div', { class: 'dbg-steps' },
     ...[['▶', 'continue'], ['⤼', 'next'], ['⤓', 'stepIn'], ['⤒', 'stepOut']].map(([l, c]) => h('button', { class: 'btn small', disabled: !stopped, onclick: () => debugCommand(c) }, l)),
     h('button', { class: 'btn small', onclick: () => debugCommand('stop') }, '■'));
-  const out = [h('div', { class: 'sheet-title' }, h('span', null, '디버그 ', h('span', { class: 'muted' }, baseName(s.program))),
+  const what = s.attach ? s.attach : s.mainClass || baseName(s.program);
+  const out = [h('div', { class: 'sheet-title' }, h('span', null, '디버그 ', h('span', { class: 'muted' }, what)),
     stopped ? h('button', { class: 'btn small', title: '멈춘 위치·스택·변수를 채팅 입력창에', onclick: () => openDebugSnapshot() }, '채팅에 첨부') : null), steps,
     h('div', { class: 'seg dbg-seg' }, seg('vars', '변수'), seg('console', '콘솔'), seg('stack', '호출 스택'), seg('out', `출력${dbg.out.length ? ' ·' : ''}`))];
   if (dbg.tab === 'out') {

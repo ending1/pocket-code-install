@@ -9,9 +9,12 @@ const net = require('net');
 const crypto = require('crypto');
 const https = require('https');
 const { spawn, execFile } = require('child_process');
+const { pathToFileURL } = require('url');
 const {
   HttpError, asUser, log, safePath
 } = require('./core');
+const Lsp = require('./lsp');
+const J = require('./debug-java');
 
 // ---------------------------------------------------------------- debugger
 //
@@ -31,6 +34,17 @@ const {
 // one carries the program's output and its end. TypeScript works through source maps
 // (tsc --sourceMap, or node's own type stripping).
 //
+// Java: Microsoft's java-debug, a bundle inside the editor's Java language server (JDT
+// LS, lsp.js), which knows the project's main classes and class path. Our own small
+// bundle (debug-java.js) starts one session of it on a Unix socket, since java-debug's
+// own command opens a TCP port to the whole network. We do not use java-debug's launch
+// either: it waits for the JVM on a port it opens on every address and never closes.
+// Instead we start the JVM ourselves, as the normal user (the language server runs as
+// root), waiting for a debugger on 127.0.0.1 only, and java-debug attaches to it; the
+// JVM's debug port takes that one connection and closes. "Attach" from the app connects
+// to a JVM that is already listening (java -agentlib:jdwp=...,server=y), here or on
+// another machine.
+//
 // Attaching to a running process by PID would need gdb/ptrace and is not offered.
 //
 // The adapter and the program run as the normal user, like Claude (core.asUser). Under
@@ -44,6 +58,10 @@ const PY_DIR = path.join(DEBUG_DIR, 'py');
 const JS_DIR = path.join(DEBUG_DIR, 'js');
 const JS_SERVER = path.join(JS_DIR, 'js-debug', 'src', 'dapDebugServer.js');
 const RUN_DIR = path.join(DEBUG_DIR, 'run'); // the js-debug sockets
+const JAVA_DIR = path.join(DEBUG_DIR, 'java');
+const JAVA_PLUGIN = path.join(JAVA_DIR, 'com.microsoft.java.debug.plugin.jar');
+const javaStartJar = () => path.join(JAVA_DIR, `pocketcode.debug-${J.START_HASH}.jar`);
+const JSOCK_DIR = path.join(DEBUG_DIR, 'jsock'); // java-debug's socket: root's, 0700 (JDT LS runs as root)
 const DEBUGPY = {
   version: '1.8.22',
   url: 'https://files.pythonhosted.org/packages/56/3d/c7dc9f35bc9e22cdb53679f844bee40fd5cff871862f60595869a433400d/debugpy-1.8.22-py2.py3-none-any.whl',
@@ -63,6 +81,11 @@ const NODE_TRIED_MAX = 25;
 const REQUEST_MS = 20000; // one DAP request
 const START_MS = 60000; // adapter start and launch (slow under proot)
 const ATTACH_MS = 25000; // js-debug launched node; the program should check in by then
+const JAVA_READY_MS = 5 * 60 * 1000; // JDT LS importing a project it has not seen (Maven downloads)
+const JAVA_CMD_MS = 120000; // a JDT LS command (a build can take a while on a phone)
+const JAVA_LOW_MEM_MB = 600; // free memory below this when starting: a warning in the output
+const JAVA_REFRESH_MS = 800; // JDT LS takes in changed files this long after being told (a job)
+const JAVA_FRESH_MS = 15000; // at most this long for changed files' classes to be rebuilt
 const IDLE_STOPPED_MS = 30 * 60 * 1000; // stopped this long with nobody touching it: end
 const KEEP_ENDED_MS = 15 * 60 * 1000; // an ended session stays readable this long
 const OUTPUT_KEEP_BYTES = 256 * 1024;
@@ -75,7 +98,7 @@ const MAX_BP_LINES = 200;
 const MAX_ARGS = 50;
 const EXPR_MAX = 2000;
 const SNAPSHOT_MAX = 8 * 1024; // the debug state attached to a chat message
-const LANGS = { python: 'Python', node: 'JavaScript/TypeScript' };
+const LANGS = { python: 'Python', node: 'JavaScript/TypeScript', java: 'Java' };
 
 const cut = (s, n) => (typeof s !== 'string' ? '' : s.length > n ? s.slice(0, n) + '…' : s);
 
@@ -119,6 +142,29 @@ function checkNode() {
       resolve(result);
     });
   });
+}
+
+// Java: the editor's Java language server, java-debug and our start bundle; and the JDKs.
+function javaBundles() {
+  return fs.existsSync(JAVA_PLUGIN) && fs.existsSync(javaStartJar()) ? [JAVA_PLUGIN, javaStartJar()] : [];
+}
+Lsp.setJavaBundles(javaBundles);
+
+function checkJava() {
+  const java21 = Lsp.findJava21();
+  const javals = Lsp.javaInstalled();
+  const jdks = J.listJdks(java21);
+  const def = J.defaultJdk(jdks);
+  const plugin = fs.existsSync(JAVA_PLUGIN);
+  const result = {
+    installed: javals && plugin && fs.existsSync(javaStartJar()), javals, plugin: plugin ? J.JAVADEBUG.plugin : null,
+    jdks: jdks.map((j) => ({ version: j.version, release: j.release, java: j.java })), default: def ? def.java : (jdks[0] ? jdks[0].java : null),
+  };
+  if (!javals) result.reason = 'Java 코드 도우미(javals) 없음';
+  else if (!plugin) result.reason = 'java-debug 없음';
+  else if (!result.installed) result.reason = '시작 모듈을 다시 만들어야 함'; // a bridge update changed it; built at start
+  if (!jdks.length) result.reason = 'JDK 없음';
+  return Promise.resolve(result);
 }
 
 function download(url, file, maxBytes, redirects = 3) {
@@ -183,6 +229,22 @@ function install(lang) {
       } finally { pyCache = null; }
       return { python: await checkPython() };
     }
+    if (lang === 'java') {
+      if (!Lsp.javaInstalled()) throw new HttpError(409, 'Java 코드 도우미(javals)가 없습니다. 개발 도구 관리에서 먼저 추가하세요 (Java 디버거가 그 안에서 돕니다).');
+      const bin = path.dirname(Lsp.findJava21());
+      if (!fs.existsSync(JAVA_PLUGIN)) {
+        await fetchUnpack('java-debug', J.JAVADEBUG, JAVA_DIR, async (tmp, stage) => {
+          await run(path.join(bin, 'jar'), ['xf', tmp, J.JAVADEBUG.entry], { cwd: stage });
+          const got = path.join(stage, J.JAVADEBUG.entry);
+          const sum = crypto.createHash('sha256').update(await fsp.readFile(got)).digest('hex');
+          if (sum !== J.JAVADEBUG.jarSha256) throw new Error('java-debug jar checksum mismatch');
+          await fsp.rename(got, path.join(stage, path.basename(JAVA_PLUGIN)));
+          await fsp.rm(path.join(stage, 'extension'), { recursive: true, force: true });
+          await buildStart(stage);
+        });
+      } else await buildStart(JAVA_DIR);
+      return { java: await checkJava() };
+    }
     try {
       await fetchUnpack('js-debug', JSDEBUG, JS_DIR, async (tmp, stage) => {
         await run('tar', ['-xzf', tmp, '-C', stage, '--no-same-owner']);
@@ -193,6 +255,76 @@ function install(lang) {
   })();
   installing.finally(() => { installing = null; }).catch(() => {});
   return installing;
+}
+
+// Compiles our start bundle (debug-java.js) into dir with the language server's JDK,
+// against the language server's own jars. A few seconds; also done when a bridge update
+// has changed it (the jar name carries a hash of the source).
+async function buildStart(dir) {
+  const bin = path.dirname(Lsp.findJava21());
+  if (!fs.existsSync(path.join(bin, 'javac'))) throw new HttpError(409, `${bin}에 javac가 없습니다 (JDK가 아닌 JRE만 있음)`);
+  const plugins = path.join(Lsp.LSP_DIR, 'jdtls', 'plugins');
+  const names = await fsp.readdir(plugins);
+  const pick = (re) => { const f = names.find((n) => re.test(n)); if (!f) throw new Error('JDT LS jar missing: ' + re); return path.join(plugins, f); };
+  const cp = [pick(/^org\.eclipse\.jdt\.ls\.core_.*\.jar$/), pick(/^org\.eclipse\.equinox\.common_.*\.jar$/), pick(/^org\.eclipse\.osgi_\d.*\.jar$/)].join(':');
+  const work = path.join(dir, `start-build-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  await fsp.rm(work, { recursive: true, force: true });
+  try {
+    const src = path.join(work, 'src', 'pocketcode', 'debug');
+    const out = path.join(work, 'out');
+    await fsp.mkdir(src, { recursive: true });
+    await fsp.mkdir(path.join(out, 'META-INF'), { recursive: true });
+    await fsp.writeFile(path.join(src, 'Start.java'), J.START_JAVA);
+    await run(path.join(bin, 'javac'), ['--release', '17', '-nowarn', '-encoding', 'UTF-8', '-cp', cp, '-d', out, path.join(src, 'Start.java')], { cwd: work });
+    await fsp.writeFile(path.join(out, 'META-INF', 'MANIFEST.MF'), J.START_MANIFEST);
+    await fsp.writeFile(path.join(out, 'plugin.xml'), J.START_PLUGIN_XML);
+    const jar = path.join(dir, path.basename(javaStartJar()));
+    await run(path.join(bin, 'jar'), ['cfm', jar + '.tmp', path.join(out, 'META-INF', 'MANIFEST.MF'), '-C', out, 'plugin.xml', '-C', out, 'pocketcode'], { cwd: work });
+    await fsp.rename(jar + '.tmp', jar);
+    for (const f of await fsp.readdir(dir)) if (/^pocketcode\.debug-.*\.jar$/.test(f) && f !== path.basename(jar)) await fsp.rm(path.join(dir, f), { force: true });
+    log('debug: built', path.basename(jar));
+  } finally {
+    await fsp.rm(work, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// JVM options typed as one line: "-Xmx256m -Dname='a b'" -> words (quotes group).
+function splitWords(s) {
+  const out = []; let cur = ''; let quote = null; let any = false;
+  for (const c of s) {
+    if (quote) { if (c === quote) quote = null; else cur += c; continue; }
+    if (c === '"' || c === "'") { quote = c; any = true; continue; }
+    if (/\s/.test(c)) { if (cur || any) out.push(cur); cur = ''; any = false; continue; }
+    cur += c;
+  }
+  if (cur || any) out.push(cur);
+  return out;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// A changed source file whose class (by its package and file name, in one of the
+// project's output folders) is older than it. No class found: cannot tell, not stale.
+function classIsStale(src, outs) {
+  // The user's own files (root reads them): no links, no fifos, only the head.
+  let st; let text; let fd = null;
+  try {
+    fd = fs.openSync(src, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    st = fs.fstatSync(fd);
+    if (!st.isFile()) return false;
+    const buf = Buffer.alloc(8192);
+    text = buf.toString('utf8', 0, fs.readSync(fd, buf, 0, buf.length, 0));
+  } catch { return false; } finally { if (fd != null) fs.closeSync(fd); }
+  const pkg = (/^\s*package\s+([\w.]+)\s*;/m.exec(text) || [])[1];
+  const rel = path.join(...(pkg ? pkg.split('.') : []), path.basename(src, '.java') + '.class');
+  for (const o of outs) {
+    try { return fs.statSync(path.join(o, rel)).mtimeMs < st.mtimeMs; } catch { /* not in this one */ }
+  }
+  return false;
+}
+
+function memAvailableMb() {
+  try { return Math.round(Number(/^MemAvailable:\s+(\d+)/m.exec(fs.readFileSync('/proc/meminfo', 'utf8'))[1]) / 1024); } catch { return null; }
 }
 
 // node for js-debug's launches: runs the real node and writes its exit code down.
@@ -279,8 +411,8 @@ class Dap {
     });
   }
 
-  respond(req, success, message) {
-    this.send({ seq: this.nextSeq++, type: 'response', request_seq: req.seq, command: req.command, success, ...(message ? { message } : {}) });
+  respond(req, success, message, body) {
+    this.send({ seq: this.nextSeq++, type: 'response', request_seq: req.seq, command: req.command, success, ...(message ? { message } : {}), ...(body ? { body } : {}) });
   }
 
   onResponse(msg) {
@@ -344,6 +476,7 @@ class DebugSession {
     const top = this.stop && this.stop.frames[0];
     return {
       id: this.id, lang: this.cfg.lang, program: this.cfg.program, args: this.cfg.args, cwd: this.cfg.cwd,
+      mainClass: this.cfg.mainClass || null, attach: this.cfg.attach ? `${this.cfg.attach.host}:${this.cfg.attach.port}` : null,
       state: this.state, exitCode: this.exitCode, byUser: Boolean(this.byUser), error: this.error || null, startedAt: this.startedAt, endedAt: this.endedAt || null,
       stop: this.stop ? { reason: this.stop.reason, text: this.stop.text, threadId: this.stop.threadId, path: top ? top.path : null, line: top ? top.line : null } : null,
       stops: this.stops,
@@ -447,6 +580,159 @@ class DebugSession {
     });
   }
 
+  // Java: through the project's language server (pinned while this session lives).
+  async launchJava() {
+    const c = this.cfg;
+    const srv = await Lsp.javaServerFor(c.program);
+    this.alive(); // before the pin: ended() releases only a pin it can see
+    this.lsp = srv; srv.pins++;
+    if (!c.cwd) c.cwd = srv.root;
+    const mem = memAvailableMb();
+    if (mem != null && mem < JAVA_LOW_MEM_MB) this.output('console', `여유 메모리가 ${mem}MB입니다. Java 언어 서버(최대 1GB)와 프로그램이 함께 돌아 느리거나 멈출 수 있습니다.\n`);
+    if (!srv.serviceReady) this.output('console', 'Java 언어 서버가 프로젝트를 읽는 중입니다 (처음 여는 Maven 프로젝트는 몇 분 걸릴 수 있습니다)…\n');
+    if (!(await srv.waitServiceReady(JAVA_READY_MS))) {
+      throw new HttpError(504, srv.state === 'exited' ? 'Java 언어 서버가 멈췄습니다' : 'Java 언어 서버가 프로젝트를 다 읽지 못했습니다 (5분)');
+    }
+    this.alive();
+    srv.lastUsed = Date.now();
+    const exec = async (command, ...args) => {
+      const r = await srv.request('workspace/executeCommand', { command, arguments: args }, JAVA_CMD_MS);
+      this.alive();
+      return r;
+    };
+    let jvm = null; // { projectName, argv }
+    if (!c.attach) {
+      // Files saved since (by the editor, Claude or anything else): JDT LS is told, and
+      // takes them in a moment later; main classes and the build need them in.
+      const touched = await srv.refreshFiles();
+      if (touched.length) await sleep(JAVA_REFRESH_MS);
+      this.alive();
+      const mains = (await exec('vscode.java.resolveMainClass', pathToFileURL(srv.root).href)) || [];
+      const m = c.mainClass ? mains.find((x) => x.mainClass === c.mainClass) : mains.find((x) => x.filePath === c.program);
+      if (!m) {
+        throw new HttpError(409, c.mainClass ? `${c.mainClass}를 찾지 못했습니다` : mains.length ? '이 파일에는 main 메서드가 없습니다. 실행할 클래스를 고르세요.' : '이 프로젝트에서 main 메서드가 있는 클래스를 찾지 못했습니다',
+          { mains: mains.slice(0, 50).map((x) => ({ mainClass: x.mainClass, projectName: x.projectName, filePath: x.filePath })) });
+      }
+      c.mainClass = m.mainClass;
+      const [modulePaths, classPaths] = await exec('vscode.java.resolveClasspath', m.mainClass, m.projectName);
+      const build = () => exec('vscode.java.buildWorkspace', JSON.stringify({ mainClass: m.mainClass, projectName: m.projectName, isFullBuild: false }));
+      let built = await build();
+      // Until the changed files' classes are newer than they are (the refresh may still
+      // be on its way), unless the build has errors (then waiting changes nothing).
+      const outs = (classPaths || []).filter((d) => d.startsWith(srv.root + '/') && !/\.jar$/i.test(d));
+      for (const end = Date.now() + JAVA_FRESH_MS; built === 1 && touched.length && Date.now() < end;) {
+        if (!touched.some((f) => classIsStale(f, outs))) break;
+        await sleep(400);
+        this.alive();
+        built = await build();
+      }
+      if (built !== 1 && !c.force) throw new HttpError(409, '컴파일 오류가 있습니다. 편집기의 빨간 표시를 확인하세요 (오류가 있어도 시작하려면 "그래도 시작").', { buildErrors: true });
+      // JDK 8 has no module path: those jars go on the class path.
+      const mods = c.jdkVersion >= 9 ? modulePaths || [] : [];
+      const cp = [...(classPaths || []), ...(c.jdkVersion >= 9 ? [] : modulePaths || [])];
+      const argv = [...splitWords(c.vmArgs || ''), '-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0',
+        ...(mods.length ? ['--module-path', mods.join(':'), '--add-modules', 'ALL-MODULE-PATH'] : []),
+        ...(cp.length ? ['-cp', cp.join(':')] : []), m.mainClass, ...c.args];
+      jvm = { projectName: m.projectName, argv };
+    }
+    // The debugger first, so that the JVM's port (open to anything on the phone until a
+    // debugger takes it) is taken the moment the JVM says it.
+    await fsp.mkdir(JSOCK_DIR, { recursive: true, mode: 0o700 });
+    await fsp.chmod(JSOCK_DIR, 0o700);
+    for (const f of await fsp.readdir(JSOCK_DIR).catch(() => [])) await fsp.rm(path.join(JSOCK_DIR, f), { force: true }).catch(() => {});
+    this.alive();
+    this.sock = path.join(JSOCK_DIR, `dap-${this.id.slice(0, 8)}.sock`);
+    await exec('pocket.debug.start', this.sock);
+    this.root = this.ctl = await this.connect('java-debug');
+    this.root.socket.on('close', () => {
+      if (this.ending || this.state === 'ended') return;
+      const j = this.jvm;
+      this.ended(null, j && (j.exitCode != null || j.signalCode != null) ? null : 'Java 디버거 연결이 끊겼습니다');
+    });
+    this.caps = await this.root.request('initialize', { ...INIT_ARGS, adapterID: 'java' }, START_MS);
+    this.alive();
+    if (c.stopOnEntry && !c.attach) this.entryAt = `${c.mainClass}#main`; // set with the breakpoints (onInitialized)
+    const host = c.attach ? c.attach.host : '127.0.0.1';
+    const port = c.attach ? c.attach.port : await this.spawnJvm(c.jdk, jvm.argv);
+    const started = this.root.request('attach', {
+      type: 'java', request: 'attach', name: 'Pocket Code', hostName: host, port, timeout: 15000,
+      ...(jvm ? { projectName: jvm.projectName } : {}),
+    }, START_MS).catch((e) => {
+      throw c.attach ? new HttpError(502, `이 폰에서 ${host}:${port}에 연결할 수 없습니다 (${cut(e.message, 200)})`) : e;
+    });
+    await Promise.all([started, this.configured]);
+    if (this.state === 'starting') this.setState('running');
+  }
+
+  // The program's JVM, as the normal user, suspended until a debugger connects to it on
+  // 127.0.0.1 (a port it picks and prints). Resolves to that port.
+  async spawnJvm(java, argv) {
+    this.alive();
+    try {
+      const port = await this.spawnJvmNow(java, argv);
+      this.alive();
+      return port;
+    } catch (e) {
+      // Stopped while the JVM was starting: terminate() did nothing (already ending),
+      // or ran kill() before there was a process.
+      if (this.jvm && this.jvm.exitCode == null && this.jvm.signalCode == null) { this.killed = false; this.kill(1000); }
+      throw e;
+    }
+  }
+
+  alive() {
+    if (this.ending || this.state === 'ended') throw new HttpError(409, '디버깅을 끝냈습니다');
+  }
+
+  spawnJvmNow(java, argv) {
+    const p = spawn(java, argv, asUser({ cwd: this.cfg.cwd, env: this.cleanEnv({}), detached: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+    this.proc = this.jvm = p;
+    p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+    p.stderr.on('data', (d) => this.output('stderr', d));
+    p.on('exit', (code, signal) => {
+      this.exitCode = code != null ? code : signal ? 128 + (os.constants.signals[signal] || 0) : null;
+      // java-debug says 'terminated' after this; if it does not, end anyway.
+      setTimeout(() => { if (this.state !== 'ended' && !this.ending) this.terminate(null); }, 5000).unref();
+    });
+    return new Promise((resolve, reject) => {
+      let head = '';
+      let over = false;
+      const timer = setTimeout(() => done(new Error('JVM이 디버그 포트를 열지 않았습니다')), START_MS);
+      const done = (e, port) => {
+        if (over) return;
+        over = true;
+        clearTimeout(timer);
+        p.stdout.removeListener('data', onHead); p.removeListener('exit', onExit); p.removeListener('error', onError);
+        p.on('error', () => {}); // spawn errors after this: the exit handler ends the session
+        p.stdout.on('data', (d) => this.output('stdout', d));
+        if (e) reject(e); else resolve(port);
+      };
+      const onHead = (d) => {
+        head += d;
+        const m = /Listening for transport dt_socket at address: (\d+)\r?\n/.exec(head);
+        if (m) { done(null, Number(m[1])); const rest = head.slice(m.index + m[0].length); if (rest) this.output('stdout', rest); } else if (head.length > 65536) done(new Error('JVM did not say its debug port'));
+      };
+      const onExit = (code) => done(new Error(cut(this.outputTail() || `JVM exited (${code})`, 500)));
+      p.stdout.on('data', onHead);
+      p.on('exit', onExit);
+      const onError = (e) => done(e);
+      p.on('error', onError);
+    });
+  }
+
+  outputTail() {
+    return this.events.filter((e) => e.type === 'output' && e.data.category === 'stderr').map((e) => e.data.text).join('').trim().split('\n').slice(-3).join('\n');
+  }
+
+  // java-debug: the program is over. The JVM's own exit (our child) has the exit code.
+  javaTerminated() {
+    const j = this.jvm;
+    if (j && j.exitCode == null && j.signalCode == null) {
+      const t = setTimeout(() => this.terminate(null), 2000);
+      j.once('exit', () => { clearTimeout(t); setImmediate(() => this.terminate(null)); });
+    } else this.terminate(null);
+  }
+
   request(command, args, ms) {
     const c = this.ctl || this.root;
     if (!c) return Promise.reject(new HttpError(409, '아직 시작하는 중입니다'));
@@ -501,8 +787,11 @@ class DebugSession {
         if (b.category !== 'telemetry') this.output(b.category, b.output);
         break;
       case 'breakpoint': this.onBreakpointEvent(b); break;
-      case 'exited': if (typeof b.exitCode === 'number') this.exitCode = b.exitCode; break;
-      case 'terminated': if (this.cfg.lang !== 'node') this.terminate(null); break; // node: the root says when it is over
+      case 'exited': if (typeof b.exitCode === 'number' && this.cfg.lang !== 'java') this.exitCode = b.exitCode; break; // java: our JVM child has it
+      case 'terminated':
+        if (this.cfg.lang === 'java') this.javaTerminated();
+        else if (this.cfg.lang !== 'node') this.terminate(null); // node: the root says when it is over
+        break;
       case 'process': if (Number.isInteger(b.systemProcessId) && b.systemProcessId > 1) this.programPid = b.systemProcessId; break;
       case 'thread': if (b.reason === 'started' && this.threadId == null) this.threadId = b.threadId; break;
       default: break;
@@ -516,6 +805,7 @@ class DebugSession {
     this.configured = new Promise((resolve, reject) => { this.onConfigured = resolve; this.onConfigFail = reject; });
     this.configured.catch(() => {});
     if (this.cfg.lang === 'node') return this.launchNode();
+    if (this.cfg.lang === 'java') return this.launchJava();
     this.startPython();
     this.caps = await this.request('initialize', { ...INIT_ARGS, adapterID: 'debugpy', supportsStartDebuggingRequest: false }, START_MS);
     // debugpy answers launch only after configurationDone, so do not wait for it first.
@@ -566,6 +856,8 @@ class DebugSession {
     this.initialized = true;
     try {
       for (const [p, lines] of this.breakpoints) await this.sendBreakpoints(p, lines);
+      // Java, stop on entry: java-debug attaches (no stopOnEntry there), so a method breakpoint on main.
+      if (this.entryAt) await this.request('setFunctionBreakpoints', { breakpoints: [{ name: this.entryAt }] }).catch(() => {});
       await this.request('setExceptionBreakpoints', { filters: ['uncaught'] });
       await this.request('configurationDone', {});
       this.onConfigured();
@@ -597,6 +889,11 @@ class DebugSession {
   }
 
   async onStopped(b) {
+    if (this.entryAt && b.reason === 'function breakpoint') { // the stop on entry: once
+      this.entryAt = null;
+      b = { ...b, reason: 'entry', description: null, text: null };
+      this.request('setFunctionBreakpoints', { breakpoints: [] }).catch(() => {});
+    }
     this.threadId = b.threadId != null ? b.threadId : this.threadId;
     let frames = [];
     try { frames = await this.frames(this.threadId, 0, MAX_FRAMES); } catch (e) { log('debug: stackTrace failed', e.message); }
@@ -705,7 +1002,7 @@ class DebugSession {
     const frames = this.stop.frames;
     const top = frames[0];
     const lines = [];
-    lines.push(`디버거 상태 (${LANGS[this.cfg.lang]}) · ${this.cfg.program}`);
+    lines.push(`디버거 상태 (${LANGS[this.cfg.lang]}) · ${this.cfg.attach ? `${this.cfg.attach.host}:${this.cfg.attach.port}에 연결` : this.cfg.mainClass || this.cfg.program}`);
     lines.push(`멈춘 이유: ${this.stop.text || this.stop.reason}`);
     if (top) lines.push(`위치: ${top.path || top.file}:${top.line}`);
     lines.push('', '호출 스택:');
@@ -747,8 +1044,10 @@ class DebugSession {
     if (this.state === 'ended' || this.ending) return;
     this.ending = true;
     if (why === 'stopped by user') this.byUser = true; else if (why) this.error = why;
-    // js-debug: the root connection owns the launch, so it ends the program.
-    try { if (this.root && this.root.open && this.proc && this.proc.exitCode == null) await this.root.request('disconnect', { terminateDebuggee: true }, 3000); } catch { /* going anyway */ }
+    // js-debug: the root connection owns the launch, so it ends the program. java-debug:
+    // always (it ends its session thread), but a JVM we attached to keeps running.
+    const live = this.cfg.lang === 'java' || (this.proc && this.proc.exitCode == null);
+    try { if (this.root && this.root.open && live) await this.root.request('disconnect', { terminateDebuggee: !this.cfg.attach }, 3000); } catch { /* going anyway */ }
     setTimeout(() => this.kill(), 1500);
     this.ended(null, null);
   }
@@ -777,7 +1076,7 @@ class DebugSession {
   stopNow() {
     if (this.state !== 'ended') {
       this.ending = true; this.error = 'bridge stopping';
-      if (this.root) this.root.send({ seq: this.root.nextSeq++, type: 'request', command: 'disconnect', arguments: { terminateDebuggee: true } });
+      if (this.root) this.root.send({ seq: this.root.nextSeq++, type: 'request', command: 'disconnect', arguments: { terminateDebuggee: !this.cfg.attach } });
       this.ended(null, null);
     }
     setTimeout(() => this.kill(800), 600).unref();
@@ -795,6 +1094,7 @@ class DebugSession {
       fs.rm(this.exitFile, { force: true }, () => {});
     }
     for (const c of [this.root, this.child]) if (c) c.close();
+    if (this.lsp) { this.lsp.pins = Math.max(0, this.lsp.pins - 1); this.lsp.lastUsed = Date.now(); this.lsp = null; }
     if (this.onConfigFail) this.onConfigFail(new HttpError(500, this.error || '디버거가 끝났습니다'));
     this.stop = null;
     this.endedAt = Date.now();
@@ -841,7 +1141,7 @@ function cleanLines(lines) {
 
 let startLock = false;
 async function startSession(b) {
-  if (!LANGS[b.lang]) throw new HttpError(400, 'lang must be python or node');
+  if (!LANGS[b.lang]) throw new HttpError(400, 'lang must be python, node or java');
   if (startLock) throw new HttpError(409, '디버거를 시작하는 중입니다');
   startLock = true;
   try { return await startLocked(b); } finally { startLock = false; }
@@ -853,28 +1153,63 @@ async function startLocked(b) {
   }
   const program = await safePath(b.program);
   if (!(await fsp.stat(program)).isFile()) throw new HttpError(400, 'program must be a file');
-  const cwd = await safePath(b.cwd || path.dirname(program));
-  if (!(await fsp.stat(cwd)).isDirectory()) throw new HttpError(400, 'cwd must be a folder');
+  // Java: the project folder (found later, from the language server) unless given.
+  const cwd = b.lang === 'java' && !b.cwd ? null : await safePath(b.cwd || path.dirname(program));
+  if (cwd && !(await fsp.stat(cwd)).isDirectory()) throw new HttpError(400, 'cwd must be a folder');
   const args = b.args == null ? [] : b.args;
   if (!Array.isArray(args) || args.length > MAX_ARGS || args.some((a) => typeof a !== 'string' || a.length > 4096 || a.includes('\0'))) throw new HttpError(400, 'bad args');
   if (b.lang === 'python') {
     const st = await checkPython();
     if (!st.installed) throw new HttpError(409, `Python 디버거를 쓸 수 없습니다: ${st.reason}`, { missing: 'python', status: st });
-  } else {
+  } else if (b.lang === 'node') {
     const st = await checkNode();
     if (!st.installed) throw new HttpError(409, `JavaScript 디버거를 쓸 수 없습니다: ${st.reason}`, { missing: 'node', status: st });
   }
+  const java = b.lang === 'java' ? await javaConfig(b, program) : {};
   const bps = await cleanBreakpointList(b.breakpoints);
-  const s = new DebugSession({ lang: b.lang, program, args, cwd, stopOnEntry: Boolean(b.stopOnEntry) });
+  const s = new DebugSession({ lang: b.lang, program, args, cwd, stopOnEntry: Boolean(b.stopOnEntry), ...java });
   current = s;
   try {
     await s.launch(bps);
   } catch (e) {
     s.error = s.error || cut(e.message, 500);
     await s.terminate(s.error);
+    if (e.status === 409 && e.extra) throw new HttpError(409, e.message, e.extra); // a choice for the app (Java main class, build errors)
     throw new HttpError(e.status === 400 ? 400 : 500, '디버깅을 시작하지 못했습니다: ' + s.error);
   }
   return s.summary();
+}
+
+// Java's extra settings: which JDK runs the program (or a JVM to attach to), main
+// class, JVM options.
+async function javaConfig(b, program) {
+  if (!/\.java$/i.test(program)) throw new HttpError(400, 'Java 디버깅은 .java 파일에서 시작합니다');
+  let st = await checkJava();
+  if (st.javals && st.plugin && !st.installed) { await buildStart(JAVA_DIR); st = await checkJava(); } // after a bridge update
+  if (!st.installed) throw new HttpError(409, `Java 디버거를 쓸 수 없습니다: ${st.reason}`, { missing: 'java', status: st });
+  const out = { force: Boolean(b.force) };
+  if (b.attach != null) {
+    const a = b.attach;
+    const host = a && typeof a.host === 'string' ? a.host.trim() : '';
+    const port = Number(a && a.port);
+    if (!/^[A-Za-z0-9]([A-Za-z0-9.-]{0,252})$|^\[?[0-9A-Fa-f:]{2,45}\]?$/.test(host)) throw new HttpError(400, '호스트가 올바르지 않습니다');
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, '포트는 1~65535입니다');
+    out.attach = { host: host.replace(/^\[|\]$/g, ''), port };
+    return out;
+  }
+  if (!st.jdks.length) throw new HttpError(409, 'JDK가 없습니다. 개발 도구 관리에서 JDK 8이나 21을 추가하세요.');
+  const jdk = b.jdk ? st.jdks.find((j) => j.java === b.jdk) : st.jdks.find((j) => j.java === st.default) || st.jdks[0];
+  if (!jdk) throw new HttpError(400, '그 JDK가 없습니다');
+  out.jdk = jdk.java; out.jdkVersion = jdk.version;
+  if (b.mainClass != null && b.mainClass !== '') {
+    if (typeof b.mainClass !== 'string' || !/^[\w$]+(\.[\w$]+)*$/.test(b.mainClass) || b.mainClass.length > 300) throw new HttpError(400, 'main 클래스 이름이 올바르지 않습니다');
+    out.mainClass = b.mainClass;
+  }
+  if (b.vmArgs != null && b.vmArgs !== '') {
+    if (typeof b.vmArgs !== 'string' || b.vmArgs.length > 2000 || b.vmArgs.includes('\0')) throw new HttpError(400, 'JVM 옵션이 올바르지 않습니다');
+    out.vmArgs = b.vmArgs;
+  }
+  return out;
 }
 
 function getSession(id) {
@@ -883,8 +1218,8 @@ function getSession(id) {
 }
 
 async function status() {
-  const [python, node] = await Promise.all([checkPython(), checkNode()]);
-  return { python, node, debugpy: DEBUGPY.version, jsDebug: JSDEBUG.version, installing: Boolean(installing), session: current ? current.summary() : null };
+  const [python, node, java] = await Promise.all([checkPython(), checkNode(), checkJava()]);
+  return { python, node, java, debugpy: DEBUGPY.version, jsDebug: JSDEBUG.version, javaDebug: J.JAVADEBUG.plugin, installing: Boolean(installing), session: current ? current.summary() : null };
 }
 
 // For the app's background notifications (/api/attention): small, polled often.
@@ -902,7 +1237,7 @@ async function handle(method, parts, b) {
   if (parts.length === 2 && method === 'GET') return status();
   if (parts.length === 2 && method === 'POST') return startSession(b);
   if (parts[2] === 'install' && parts.length === 3 && method === 'POST') {
-    if (!LANGS[b.lang]) throw new HttpError(400, 'lang must be python or node');
+    if (!LANGS[b.lang]) throw new HttpError(400, 'lang must be python, node or java');
     return install(b.lang);
   }
   const s = getSession(parts[2]);
@@ -934,6 +1269,7 @@ function stopAll() { if (current) current.stopNow(); }
 module.exports.DEBUGPY = DEBUGPY;
 module.exports.JSDEBUG = JSDEBUG;
 module.exports.attention = attention;
+module.exports.checkJava = checkJava;
 module.exports.checkNode = checkNode;
 module.exports.checkPython = checkPython;
 module.exports.getSession = getSession;
