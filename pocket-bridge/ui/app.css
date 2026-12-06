@@ -577,3 +577,4 @@ body.wide #slash-pop { left: max(14px, calc((100% - 840px) / 2)); right: max(14p
 .mono { font-family: var(--mono); }
 .svc-row.sel { background: var(--panel2); }
 .offscreen { position: fixed; left: -9999px; top: 0; }
+#viewer-body .open-note .sub { font-size: 12px; color: var(--muted); word-break: break-all; }

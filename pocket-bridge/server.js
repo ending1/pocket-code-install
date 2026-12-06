@@ -36,9 +36,10 @@ const Models = require('./lib/models');
 const Terminals = require('./lib/terminals');
 const Debug = require('./lib/debug');
 const Sql = require('./lib/sql');
+const Ext = require('./lib/ext');
 const Update = require('./lib/update');
 
-const VERSION = '0.23.0';
+const VERSION = '0.24.0';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
 
@@ -647,7 +648,7 @@ async function handle(req, res) {
   // --- info
   if (method === 'GET' && url.pathname === '/api/info') {
     return sendJson(res, 200, {
-      version: VERSION, claude: CLAUDE_VERSION, roots: ROOTS, defaultCwd: CONFIG.defaultCwd, inbox: CONFIG.inbox,
+      version: VERSION, claude: CLAUDE_VERSION, roots: ROOTS, defaultCwd: CONFIG.defaultCwd, inbox: CONFIG.inbox, ext: Ext.load().length,
       permissionMode: CONFIG.permissionMode, idleMinutes: CONFIG.idleMinutes, node: process.version,
       // choice: the phone, where a session may run as the normal user or as root.
       runAs: { choice: Boolean(CLAUDE_USER), user: CLAUDE_USER ? CLAUDE_USER.name : null, default: CLAUDE_USER ? CONFIG.runAs : (BRIDGE_IS_ROOT ? 'root' : 'user') },
@@ -793,6 +794,7 @@ async function handle(req, res) {
   }
 
   // --- SQL
+  if (parts[1] === 'ext') return sendJson(res, 200, await Ext.handle(method, parts, method === 'POST' ? await readJson(req) : {}));
   if (parts[1] === 'sql') {
     const b = method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams);
     return sendJson(res, 200, await Sql.handle(method, parts, b));

@@ -290,6 +290,12 @@ async function loadTab(t, size) {
   const show = (...nodes) => { t.el.replaceChildren(...nodes); };
   const sizeText = size != null ? ` (${fmtSize(size)})` : '';
   try {
+    // An add-on module that knows this file (formats that do not ship with the bridge).
+    if (state.info && state.info.ext && !t.skipExt) {
+      const d = await api('POST', '/api/ext/detect', { path: p }).catch(() => null);
+      if (stale()) return;
+      if (d && d.match) { t.kind = 'other'; show(extNote(d.match, p, () => { t.skipExt = true; loadTab(t, size); })); return; }
+    }
     if (OTHER_APP.test(p)) { t.kind = 'other'; show(otherAppNote('여기서는 볼 수 없는 형식입니다' + sizeText, p)); return; }
     const media = IMG.test(p) ? 'img' : VIDEO.test(p) ? 'video' : AUDIO.test(p) ? 'audio' : null;
     if (media) {

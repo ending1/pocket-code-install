@@ -65,6 +65,29 @@ async function openExternal(p) {
 }
 window.pocketOnOpened = (r) => { if (r && !r.ok) toast('열지 못했습니다: ' + (r.error || '')); };
 
+// A file an add-on module can convert: convert, then hand the copy to the phone's apps.
+function extNote(m, p, plain) {
+  const box = h('div', { class: 'note open-note' });
+  const draw = (...kids) => box.replaceChildren(...kids.filter(Boolean));
+  const go = async (btn) => {
+    btn.disabled = true; btn.textContent = '변환 중…';
+    try {
+      const r = await api('POST', '/api/ext/convert', { path: p });
+      draw(h('div', null, `${r.label || '변환한 파일'} (${fmtSize(r.bytes)})`),
+        r.steps && r.steps.length ? h('div', { class: 'sub' }, r.steps.join(' → ')) : null,
+        h('div', { class: 'sub mono' }, r.path),
+        h('button', { class: 'btn primary', onclick: () => openExternal(r.path) }, NATIVE ? '휴대폰 앱으로 열기' : '내려받기'),
+        h('button', { class: 'btn', onclick: () => { openFiles(true); openDir(r.path.replace(/\/[^/]*$/, '')); } }, '폴더 보기'));
+      openExternal(r.path);
+    } catch (e) { btn.disabled = false; btn.textContent = '다시 변환'; toast(e.message); }
+  };
+  const btn = h('button', { class: 'btn primary', onclick: () => go(btn) }, '변환해서 열기');
+  draw(h('div', null, `${m.label} (${fmtSize(m.size)})`), h('div', { class: 'sub' }, `추가 모듈 "${m.module}"로 열 수 있습니다. 변환한 사본은 받은 파일 폴더의 converted에 7일 동안 둡니다.`), btn,
+    h('button', { class: 'btn', onclick: () => openExternal(p) }, NATIVE ? '원본을 다른 앱으로' : '원본 내려받기'),
+    plain ? h('button', { class: 'btn', onclick: plain }, '그냥 열기') : null);
+  return box;
+}
+
 function otherAppNote(text, p) {
   return h('div', { class: 'note open-note' }, h('div', null, text),
     h('button', { class: 'btn primary', onclick: () => openExternal(p) }, NATIVE ? '휴대폰 앱으로 열기' : '내려받기'));
