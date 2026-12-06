@@ -43,6 +43,9 @@
       <button id="btn-keepon" class="foot-row" hidden>
         <span class="foot-icon">☀</span><span class="grow">작업 중 화면 켜두기</span><span id="keepon-switch" class="switch"></span>
       </button>
+      <button id="btn-db" class="foot-row">
+        <span class="foot-icon">⛁</span><span class="grow">데이터베이스</span><span class="muted">SQL</span>
+      </button>
       <button id="btn-doctor" class="foot-row">
         <span class="foot-icon">✚</span><span class="grow">상태 점검</span><span id="doctor-mini" class="muted"></span>
       </button>
@@ -181,6 +184,18 @@
   </div>
 </div>
 
+<!-- SQL (ui/js/sql.js): editor above the result table, covers the whole app -->
+<div id="db-view" class="hidden">
+  <div class="overlay-head">
+    <button id="btn-db-close" class="icon-btn" title="채팅으로 돌아가기">←</button>
+    <button id="btn-db-conn" class="db-conn" title="접속 고르기·추가"></button>
+    <span id="db-badges"></span>
+  </div>
+  <div id="db-editor"></div>
+  <div id="db-bar"></div>
+  <div id="db-result"></div>
+</div>
+
 <!-- bottom sheet (phone) / popover (wide): model, permission mode, usage -->
 <div id="sheet-scrim" class="hidden"></div>
 <div id="sheet" class="hidden" role="dialog"></div>
@@ -205,6 +220,7 @@
 <script src="/ui/js/editor.js"></script>
 <script src="/ui/js/debug.js"></script>
 <script src="/ui/js/terminal.js"></script>
+<script src="/ui/js/sql.js"></script>
 <script src="/ui/js/start.js"></script>
 </body>
 </html>

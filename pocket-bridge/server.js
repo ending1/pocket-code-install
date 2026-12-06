@@ -35,9 +35,10 @@ const Lsp = require('./lib/lsp');
 const Models = require('./lib/models');
 const Terminals = require('./lib/terminals');
 const Debug = require('./lib/debug');
+const Sql = require('./lib/sql');
 const Update = require('./lib/update');
 
-const VERSION = '0.21.0';
+const VERSION = '0.22.0';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
 
@@ -791,6 +792,12 @@ async function handle(req, res) {
     return sendJson(res, method === 'POST' && parts.length === 2 ? 201 : 200, await Debug.handle(method, parts, b));
   }
 
+  // --- SQL
+  if (parts[1] === 'sql') {
+    const b = method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams);
+    return sendJson(res, 200, await Sql.handle(method, parts, b));
+  }
+
   // --- models and plan usage
   if (method === 'GET' && url.pathname === '/api/models') return sendJson(res, 200, { models: Models.MODELS });
   if (method === 'GET' && url.pathname === '/api/commands') return sendJson(res, 200, { commands: COMMANDS });
@@ -902,6 +909,7 @@ function shutdown() {
   for (const s of sessions.values()) s.close();
   for (const t of [...Terminals.terms.values()]) t.close();
   Debug.stopAll();
+  Sql.closeAll().catch(() => {}); // open transactions are rolled back
   // Before the exit below: a JDT LS left running would hold its workspace lock (and 1GB).
   for (const l of [...Lsp.lspServers.values()]) l.stop(1500);
   Account.stopLogin('cancelled');

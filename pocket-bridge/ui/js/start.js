@@ -227,6 +227,7 @@ document.addEventListener('keydown', (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ae?.tagName || '') || Boolean(ae?.isContentEditable);
   if (e.key === 'Escape') {
     if (sheetKind) { e.preventDefault(); closeSheet(); return; }
+    if (sqlShown()) { e.preventDefault(); closeDbView(); return; }
     if (!$('#viewer').classList.contains('hidden')) { e.preventDefault(); closeViewer(); return; }
   }
   if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {

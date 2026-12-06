@@ -131,6 +131,12 @@ function renderSheet() {
   else if (sheetKind === 'debug') el.replaceChildren(...debugSheet());
   else if (sheetKind === 'dbgstart') el.replaceChildren(...dbgStartSheet());
   else if (sheetKind === 'dbgsnap') el.replaceChildren(...dbgSnapSheet());
+  else if (sheetKind === 'dbconns') el.replaceChildren(...dbConnsSheet().filter((x) => x != null && x !== false));
+  else if (sheetKind === 'dbedit') el.replaceChildren(...dbEditSheet().filter((x) => x != null && x !== false));
+  else if (sheetKind === 'dbpw') el.replaceChildren(...dbPwSheet().filter((x) => x != null && x !== false));
+  else if (sheetKind === 'dbconfirm') el.replaceChildren(...dbConfirmSheet().filter((x) => x != null && x !== false));
+  else if (sheetKind === 'dbtables') el.replaceChildren(...dbTablesSheet().filter((x) => x != null && x !== false));
+  else if (sheetKind === 'dbcell') el.replaceChildren(...dbCellSheet().filter((x) => x != null && x !== false));
 }
 
 let showMoreModels = false;

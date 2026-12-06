@@ -1,3 +1,4 @@
 * text=auto eol=lf
 *.apk binary
 SHA256SUMS text eol=lf
+sql/*.js -text

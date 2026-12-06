@@ -181,3 +181,4 @@ async function updateBridge(force) {
 
 module.exports.updateBridge = updateBridge;
 module.exports.updateCheck = updateCheck;
+module.exports.updateBase = updateBase;

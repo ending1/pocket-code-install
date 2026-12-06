@@ -310,6 +310,7 @@ new ResizeObserver(() => fitTerm(termActive())).observe($('#term-host'));
 window.pocketBack = function () {
   if (sheetKind) { closeSheet(); return true; }
   if (termShown()) { closeTermView(); return true; }
+  if (sqlShown()) { closeDbView(); return true; }
   if (viewerShown()) { const t = activeTab(); if (t && t.showingDiff) toggleDiff(t); else closeViewer(); return true; }
   if (!isWide() && document.body.classList.contains('files-open')) { openFiles(false); return true; }
   if (!isWide() && document.body.classList.contains('drawer-open')) { openDrawer(false); return true; }
