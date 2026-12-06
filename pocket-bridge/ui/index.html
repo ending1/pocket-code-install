@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="color-scheme" content="dark">
+<meta name="style-nonce" content="%STYLE_NONCE%">
+<title>Pocket Code</title>
+<link rel="stylesheet" href="/ui/app.css">
+</head>
+<body>
+<!-- Phone: the session list is a drawer that slides in from the left (☰), the
+     file browser a panel that slides in from the right (📁).
+     Wide screens (body.wide, e.g. Samsung DeX): both sit beside the chat. -->
+<div id="app">
+  <aside id="drawer">
+    <div class="drawer-head">
+      <span class="brand"><span class="logo">&gt;_</span> Pocket Code</span>
+      <button id="btn-drawer-close" class="icon-btn narrow-only" title="닫기">✕</button>
+    </div>
+    <button id="btn-new" class="new-btn"><span class="plus">＋</span> 새 세션</button>
+    <div class="hist-search">
+      <input id="hist-q" type="search" placeholder="지난 대화 검색" aria-label="지난 대화 검색" autocomplete="off" enterkeyhint="search">
+      <button id="hist-q-clear" class="hidden" title="검색 지우기" aria-label="검색 지우기">✕</button>
+    </div>
+    <div class="drawer-scroll">
+      <div class="nav-title">실행 중</div>
+      <div id="live-list"></div>
+      <div class="nav-title">최근 대화</div>
+      <div id="hist-cwd" class="nav-sub"></div>
+      <div id="hist-list"></div>
+    </div>
+    <div class="drawer-foot">
+      <button id="btn-account" class="foot-row">
+        <span class="foot-icon">◉</span><span class="grow">Claude 계정</span><span id="account-mini" class="muted"></span>
+      </button>
+      <button id="btn-usage-row" class="foot-row">
+        <span class="foot-icon">◔</span><span class="grow">사용량</span><span id="usage-mini" class="muted"></span>
+      </button>
+      <button id="btn-mcp" class="foot-row">
+        <span class="foot-icon">⚇</span><span class="grow">연결된 서비스</span><span id="mcp-mini" class="muted"></span>
+      </button>
+      <button id="btn-keepon" class="foot-row" hidden>
+        <span class="foot-icon">☀</span><span class="grow">작업 중 화면 켜두기</span><span id="keepon-switch" class="switch"></span>
+      </button>
+      <button id="btn-doctor" class="foot-row">
+        <span class="foot-icon">✚</span><span class="grow">상태 점검</span><span id="doctor-mini" class="muted"></span>
+      </button>
+      <button id="btn-update" class="foot-row">
+        <span class="foot-icon">⟳</span><span class="grow">업데이트</span><span id="update-mini" class="muted"></span>
+      </button>
+      <button id="btn-tools" class="foot-row" hidden>
+        <span class="foot-icon">⚒</span><span class="grow">개발 도구 관리</span><span class="muted">Java · Python</span>
+      </button>
+    </div>
+  </aside>
+  <div id="split-left" class="splitter" data-var="--left-w" data-side="left"></div>
+
+  <section id="chat">
+    <header id="top">
+      <button id="btn-menu" class="icon-btn" title="세션 목록 (Ctrl+B)">☰</button>
+      <div id="title">
+        <div id="session-label">새 세션</div>
+        <div id="session-sub"><span id="status-dot" class="dot"></span><span id="session-cwd"></span></div>
+      </div>
+      <button id="btn-stop" class="btn small danger hidden">중지</button>
+      <button id="btn-changes" class="icon-btn changes-icon hidden" title="이 대화에서 바뀐 파일">±</button>
+      <button id="btn-term" class="icon-btn term-icon" title="터미널 (Ctrl+`)">&gt;_</button>
+      <button id="btn-files" class="icon-btn" title="파일 (Ctrl+E)">📁</button>
+    </header>
+
+    <div id="log"></div>
+    <div id="empty" class="hidden">
+      <div class="empty-logo">&gt;_</div>
+      <div class="empty-title">무엇을 도와드릴까요?</div>
+      <button id="btn-cwd" class="cwd-pick" title="작업 폴더 바꾸기">
+        <span class="muted">작업 폴더</span> <span id="empty-cwd"></span> <span class="muted">▾</span>
+      </button>
+    </div>
+
+    <div id="working" class="hidden">
+      <span class="spinner"></span>
+      <span id="working-text">Claude 작업 중</span>
+      <button id="btn-stop2" class="btn small danger">중지</button>
+    </div>
+    <div id="procs-bar" class="hidden">
+      <span id="procs-text"></span>
+      <button id="btn-kill" class="btn small danger">모두 종료</button>
+    </div>
+    <div id="composer">
+      <div id="slash-pop" class="hidden" role="listbox" aria-label="명령"></div>
+      <div class="composer-box">
+        <div id="attach-tray" class="hidden"></div>
+        <textarea id="input" rows="1" placeholder="Claude에게 요청…" autocomplete="off"></textarea>
+        <div class="composer-bar">
+          <button id="btn-add" class="add-btn" title="사진·파일 첨부">＋</button>
+          <button id="chip-mode" class="chip" title="권한 모드"></button>
+          <span class="grow"></span>
+          <button id="chip-model" class="chip" title="모델과 노력"></button>
+          <button id="btn-usage" class="ring" title="사용량"><svg viewBox="0 0 36 36"><circle class="ring-bg" cx="18" cy="18" r="14"/><circle id="ring-fg" class="ring-fg" cx="18" cy="18" r="14"/></svg></button>
+          <button id="btn-mic" class="mic hidden" title="음성 입력 (한 번 누르고 말하기, 다시 누르면 끝)"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg></button>
+          <button id="btn-send" class="send" title="보내기">↑</button>
+        </div>
+      </div>
+      <input id="att-camera" type="file" accept="image/*" capture="environment" hidden>
+      <input id="att-photo" type="file" accept="image/*" multiple hidden>
+      <input id="att-file" type="file" multiple hidden>
+    </div>
+  </section>
+  <div id="split-right" class="splitter" data-var="--right-w" data-side="right"></div>
+
+  <aside id="pane-right">
+    <section id="view-files">
+      <div class="pane-head">
+        <span class="pane-title">파일</span>
+        <button id="btn-tabs" class="btn small hidden" title="열어 둔 파일로 돌아가기">열린 파일</button>
+        <button id="btn-files-close" class="icon-btn narrow-only" title="닫기">✕</button>
+      </div>
+      <div class="toolbar">
+        <select id="root-select"></select>
+        <button id="btn-up" class="btn small">↑ 위로</button>
+        <button id="btn-mkdir" class="btn small">새 폴더</button>
+        <label class="btn small">업로드<input id="upload" type="file" multiple hidden></label>
+        <button id="btn-here" class="btn small primary">여기서 새 세션</button>
+        <button id="btn-here-term" class="btn small" title="이 폴더에서 터미널 열기">터미널</button>
+      </div>
+      <div id="crumbs"></div>
+      <div class="toolbar">
+        <input id="search-q" type="search" placeholder="검색어">
+        <select id="search-mode"><option value="name">파일명</option><option value="content">내용</option></select>
+        <button id="btn-search" class="btn small">검색</button>
+        <button id="btn-replace" class="btn small" title="이 폴더의 여러 파일에서 찾아 바꾸기">바꾸기</button>
+      </div>
+      <div id="file-list"></div>
+    </section>
+
+    <!-- file viewer / editor (tabs): covers the file panel -->
+    <div id="viewer" class="hidden">
+      <div class="overlay-head">
+        <button id="btn-close" class="icon-btn" title="파일 목록으로 (Esc)">←</button>
+        <div id="tab-bar" role="tablist"></div>
+      </div>
+      <div class="viewer-sub">
+        <span id="viewer-title"></span>
+        <button id="btn-attach" class="btn small" title="이 파일 경로를 입력창에 넣기">첨부</button>
+        <button id="btn-open" class="btn small">앱으로 열기</button>
+      </div>
+      <div id="ed-bar" class="hidden">
+        <button id="btn-edit" class="btn small">편집</button>
+        <button id="btn-save" class="btn small primary" disabled>저장</button>
+        <button id="btn-undo" class="icon-btn" title="되돌리기 (Ctrl+Z)">↶</button>
+        <button id="btn-redo" class="icon-btn" title="다시 하기 (Ctrl+Y)">↷</button>
+        <button id="btn-find" class="icon-btn" title="찾기·바꾸기 (Ctrl+F)">⌕</button>
+        <button id="btn-info" class="icon-btn hidden" title="설명·오류 (커서 위치)">ⓘ</button>
+        <button id="btn-outline" class="btn small" title="기호 목록 (Ctrl+Shift+O)">기호</button>
+        <button id="btn-diff" class="btn small" title="바뀐 내용 보기">비교</button>
+        <button id="btn-more" class="icon-btn" title="정의로 이동, 사용처, 찾아 바꾸기, 설정">⋯</button>
+      </div>
+      <div id="ed-note" class="hidden"></div>
+      <div id="viewer-body"></div>
+    </div>
+  </aside>
+</div>
+<div id="scrim" class="hidden"></div>
+
+<!-- terminal (xterm.js, ui/term.js loaded on first use): covers the whole app -->
+<div id="term-view" class="hidden">
+  <div class="overlay-head">
+    <button id="btn-term-close" class="icon-btn" title="채팅으로 돌아가기">←</button>
+    <div id="term-tabs" role="tablist"></div>
+    <button id="btn-term-new" class="icon-btn" title="새 터미널">＋</button>
+    <button id="btn-term-font" class="icon-btn term-font" title="글자 크기">Aa</button>
+  </div>
+  <div id="term-host"></div>
+  <div id="term-keys"></div>
+  <div id="term-line">
+    <input id="term-input" type="text" placeholder="명령 입력 (한글 가능), Enter로 보내기" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send">
+    <button id="btn-term-send" class="btn small primary">보내기</button>
+  </div>
+</div>
+
+<!-- bottom sheet (phone) / popover (wide): model, permission mode, usage -->
+<div id="sheet-scrim" class="hidden"></div>
+<div id="sheet" class="hidden" role="dialog"></div>
+
+<!-- token (browser mode only) -->
+<div id="token-dlg" class="hidden">
+  <div class="card">
+    <h3>토큰 입력</h3>
+    <p>Termux에서 <code>pocket-bridge token</code> 을 실행해 나온 값을 붙여넣으세요.</p>
+    <input id="token-input" type="password" autocomplete="off">
+    <button id="btn-token" class="btn primary">확인</button>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+<script src="/ui/app.js"></script>
+</body>
+</html>

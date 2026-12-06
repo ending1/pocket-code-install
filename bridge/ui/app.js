@@ -14,7 +14,7 @@ if (NATIVE && NATIVE.openTools) {
 const state = {
   token: null, info: null,
   sessionId: null, es: null, status: null,
-  toolCards: new Map(), permCards: new Map(),
+  toolCards: new Map(), permCards: new Map(), subSteps: new Map(), todos: null, seenUuids: new Set(),
   filesPath: null,
   models: [], usage: null,
   cur: null, // settings of the open session: { model, resolvedModel, effort, permissionMode }
@@ -259,8 +259,14 @@ function tick() {
   let what = 'Claude 작업 중';
   const pending = [...state.permCards.values()].some((c) => !c.classList.contains('done'));
   const running = [...state.toolCards.values()].filter((c) => c.classList.contains('running'));
+  const doing = running.filter((c) => c.dataset.name !== 'TodoWrite');
   if (pending) what = '승인을 기다리는 중';
-  else if (running.length) what = running[running.length - 1].dataset.name + ' 실행 중';
+  else if (doing.length) what = workingWords(doing[doing.length - 1]);
+  if (!pending && state.todos) {
+    const done = state.todos.filter((t) => t.status === 'completed').length;
+    const cur = state.todos.find((t) => t.status === 'in_progress');
+    if (done < state.todos.length) what = `할 일 ${done}/${state.todos.length}` + (cur ? ' · ' + (cur.activeForm || cur.content) : '') + (doing.length ? ' · ' + toolLabel(doing[doing.length - 1].dataset.name) : '');
+  }
   $('#working-text').textContent = `${what} · ${fmtElapsed(now - (state.busySince || now))}`;
   bar.classList.remove('hidden');
   // A tool whose approval is still open has not started: say so instead of "실행 중".
@@ -301,19 +307,122 @@ function scrollDown(force) {
 function sys(text, cls) { log().append(h('div', { class: 'sys ' + (cls || '') }, text)); scrollDown(); updateEmpty(); }
 function updateEmpty() { $('#empty').classList.toggle('hidden', Boolean(state.sessionId) || log().children.length > 0); }
 
+// Tool names in words. MCP tools (mcp__server__tool) show as "server · tool".
+const TOOL_KO = {
+  Bash: '명령', Read: '읽기', Edit: '수정', MultiEdit: '수정', Write: '쓰기', NotebookEdit: '노트북 수정',
+  Grep: '검색', Glob: '파일 찾기', Task: '하위 작업', Agent: '하위 작업', TodoWrite: '할 일',
+  WebSearch: '웹 검색', WebFetch: '웹 페이지', Skill: '스킬', ToolSearch: '도구 찾기', Monitor: '지켜보기',
+  ScheduleWakeup: '예약', TaskStop: '작업 멈춤', AskUserQuestion: '질문', ExitPlanMode: '계획',
+};
+function toolLabel(name) {
+  if (TOOL_KO[name]) return TOOL_KO[name];
+  const m = /^mcp__(.+?)__(.+)$/.exec(name || '');
+  return m ? m[1].replace(/^claude_ai_/, '') + ' · ' + m[2] : name;
+}
+const isSubagent = (name) => name === 'Task' || name === 'Agent';
+function todoCount(input) {
+  const list = Array.isArray(input && input.todos) ? input.todos : [];
+  return `${list.filter((t) => t.status === 'completed').length}/${list.length} 완료`;
+}
 function toolSummary(name, input) {
   input = input || {};
+  if (isSubagent(name)) return input.description || (input.prompt || '').slice(0, 120);
+  if (name === 'TodoWrite') return todoCount(input);
+  if (name === 'WebSearch') return input.query || '';
+  if (name === 'Skill') return input.skill || input.command || '';
+  if (name === 'Grep') return input.pattern + (input.path ? '  · ' + input.path : '');
   return input.command || input.file_path || input.notebook_path || input.pattern || input.url
     || input.description || input.prompt || JSON.stringify(input).slice(0, 120);
 }
+// Status line while a tool runs: "명령 실행 중: npm test", "하위 작업 중: 원인 찾기 (단계 3)".
+function workingWords(card) {
+  const name = card.dataset.name;
+  const sum = String(toolSummary(name, card.toolInput) || '').replace(/\s+/g, ' ').slice(0, 60);
+  if (isSubagent(name)) return `하위 작업 중: ${sum}` + (card.subCount ? ` (단계 ${card.subCount})` : '');
+  return `${toolLabel(name)} 실행 중` + (sum ? ': ' + sum : '');
+}
+// A checklist from TodoWrite (not every CLI version uses it).
+function todoList(input) {
+  const list = Array.isArray(input && input.todos) ? input.todos : [];
+  return h('ul', { class: 'todo-list' }, ...list.map((t) => h('li', { class: 'todo ' + (t.status || '') },
+    h('span', { class: 'todo-mark' }, t.status === 'completed' ? '☑' : t.status === 'in_progress' ? '◐' : '☐'),
+    h('span', null, t.status === 'in_progress' ? (t.activeForm || t.content) : t.content))));
+}
+
+// A subagent's answer comes wrapped by the CLI (tool list, a hand-back frame, the agent id,
+// a usage tag, every line indented). Only the report is shown, plus a short usage line.
+function subagentReport(raw) {
+  let t = String(raw || '').replace(/<tools-used-before-summary>[\s\S]*?<\/tools-used-before-summary>/g, '');
+  let usage = '';
+  t = t.replace(/<usage>([\s\S]*?)<\/usage>/g, (all, u) => {
+    const num = (k) => { const m = new RegExp(k + ':\\s*(\\d+)').exec(u); return m ? Number(m[1]) : null; };
+    const parts = [];
+    if (num('subagent_tokens') != null) parts.push('토큰 ' + num('subagent_tokens').toLocaleString());
+    if (num('tool_uses') != null) parts.push('도구 ' + num('tool_uses') + '회');
+    if (num('duration_ms') != null) parts.push((num('duration_ms') / 1000).toFixed(1) + '초');
+    usage = parts.join(' · ');
+    return '';
+  });
+  const follows = t.indexOf('The report follows:');
+  if (/\[Subagent hand-back\]/.test(t) && follows >= 0) t = t.slice(follows + 'The report follows:'.length);
+  t = t.replace(/\n?\s*agentId: [0-9a-f]+ \(use SendMessage[^\n]*\)\s*$/, '');
+  // Take away the indent the CLI put on every line.
+  const lines = t.replace(/^\s*\n/, '').replace(/\s+$/, '').split('\n');
+  const indent = Math.min(...lines.filter((l) => l.trim()).map((l) => l.match(/^ */)[0].length));
+  if (indent > 0 && Number.isFinite(indent)) t = lines.map((l) => l.slice(indent)).join('\n'); else t = lines.join('\n');
+  return { text: t.trim() || String(raw || ''), usage };
+}
+
+// Messages from inside a subagent carry parent_tool_use_id: they go into its card as
+// steps instead of into the conversation.
+function addSubStep(m) {
+  const card = state.toolCards.get(m.parent_tool_use_id);
+  const steps = card && $('.sub-steps', card);
+  if (!steps) return false;
+  if (m.type === 'assistant') {
+    for (const c of m.message.content || []) {
+      if (c.type === 'tool_use') {
+        card.subCount = (card.subCount || 0) + 1;
+        const row = h('li', { class: 'sub-step running' }, h('span', { class: 'sub-name' }, toolLabel(c.name)), h('span', { class: 'sub-sum' }, toolSummary(c.name, c.input)));
+        state.subSteps.set(c.id, row);
+        steps.append(row);
+        steps.scrollTop = steps.scrollHeight;
+        $('.tool-sum', card).textContent = toolSummary(card.dataset.name, card.toolInput) + ' · 단계 ' + card.subCount;
+      } else if (c.type === 'text' && c.text.trim()) {
+        const note = $('.sub-note', card);
+        note.textContent = c.text.trim().slice(0, 300);
+        note.classList.remove('hidden');
+      }
+    }
+  } else if (m.type === 'user' && Array.isArray(m.message && m.message.content)) {
+    for (const c of m.message.content) {
+      const row = c.type === 'tool_result' && state.subSteps.get(c.tool_use_id);
+      if (row) { row.classList.remove('running'); if (c.is_error) row.classList.add('error'); state.subSteps.delete(c.tool_use_id); }
+    }
+  }
+  tick();
+  return true;
+}
 
 function addToolCard(block, ts) {
-  const body = h('div', { class: 'tool-body' }, h('pre', null, JSON.stringify(block.input, null, 2)));
-  const card = h('div', { class: 'tool running', 'data-id': block.id, 'data-name': block.name, 'data-start': String(ts || Date.now()) },
+  const input = block.input || {};
+  let body;
+  let extra = null;
+  if (isSubagent(block.name)) {
+    // Steps show without opening the card; the full request is one tap away.
+    extra = h('div', { class: 'sub-box' }, h('div', { class: 'sub-note hidden' }), h('ul', { class: 'sub-steps' }));
+    body = h('div', { class: 'tool-body' }, h('div', { class: 'sys' }, '요청' + (input.subagent_type ? ' · ' + input.subagent_type : '')), h('pre', null, input.prompt || JSON.stringify(input, null, 2)));
+  } else if (block.name === 'TodoWrite') {
+    state.todos = Array.isArray(input.todos) ? input.todos : null;
+    extra = todoList(input);
+    body = h('div', { class: 'tool-body' });
+  } else body = h('div', { class: 'tool-body' }, h('pre', null, JSON.stringify(block.input, null, 2)));
+  const card = h('div', { class: 'tool running' + (isSubagent(block.name) ? ' subagent' : ''), 'data-id': block.id, 'data-name': block.name, 'data-start': String(ts || Date.now()) },
     h('div', { class: 'tool-head', onclick: () => card.classList.toggle('open') },
-      h('span', { class: 'tool-name' }, block.name), h('span', { class: 'tool-sum' }, toolSummary(block.name, block.input)),
+      h('span', { class: 'tool-name', title: block.name }, toolLabel(block.name)), h('span', { class: 'tool-sum' }, toolSummary(block.name, block.input)),
       h('span', { class: 'tool-state' }, '실행 중')),
     toolActions(block.name, block.input, () => card),
+    extra,
     body);
   card.toolInput = block.input;
   state.toolCards.set(block.id, card);
@@ -331,6 +440,14 @@ function addToolResult(block, ts) {
   card.dataset.end = String(ts || Date.now());
   finishTool(card, block.is_error ? '오류' : '완료');
   if (!block.is_error) afterToolEdit(card, ts);
+  if (isSubagent(card.dataset.name) && !block.is_error) {
+    for (const r of card.querySelectorAll('.sub-step.running')) r.classList.remove('running');
+    const rep = subagentReport(text);
+    $('.sub-box', card).append(h('div', { class: 'sub-result' }, renderMarkdown(rep.text.length > 20000 ? rep.text.slice(0, 20000) + '\n…(생략)' : rep.text)),
+      rep.usage ? h('div', { class: 'sub-usage' }, rep.usage) : null);
+    return;
+  }
+  if (card.dataset.name === 'TodoWrite') return; // the checklist says it all
   $('.tool-body', card).append(h('div', { class: 'sys' }, '결과'), h('pre', null, text.length > 20000 ? text.slice(0, 20000) + '\n…(생략)' : text));
 }
 
@@ -350,6 +467,34 @@ function permDetail(p) {
     case 'Write': return h('div', null, h('div', { class: 'sys' }, i.file_path), h('pre', null, String(i.content || '').split('\n').slice(0, 60).join('\n')));
     default: return h('pre', null, JSON.stringify(i, null, 2));
   }
+}
+
+// The CLI's own "from now on" suggestions for one approval, in words.
+function ruleWords(r) {
+  const c = r.ruleContent;
+  if (!c) return `${r.toolName} 도구 전체`;
+  if (r.toolName === 'Bash') {
+    const pre = c.match(/^(.+?)(?::\*| \*)$/);
+    return pre ? `'${pre[1]}'(으)로 시작하는 명령` : `명령 '${c}'`;
+  }
+  return `${r.toolName}(${c})`;
+}
+function alwaysChoices(p) {
+  const out = [];
+  (p.suggestions || []).forEach((s, index) => {
+    if (!s || typeof s !== 'object') return;
+    if (s.type === 'addRules' && Array.isArray(s.rules) && s.rules.length) {
+      const what = s.rules.map(ruleWords).join(', ');
+      out.push({ index, scope: 'session', label: '이 세션 동안 묻지 않기', sub: what });
+      out.push({ index, scope: 'folder', label: '이 폴더에서 계속 묻지 않기', sub: what + ' · 폴더의 .claude/settings.local.json 에 저장' });
+    } else if (s.type === 'setMode' && s.mode) {
+      const label = s.mode === 'acceptEdits' ? '이 세션 동안 파일 수정은 묻지 않기' : `이 세션 동안 '${s.mode}' 모드로`;
+      out.push({ index, scope: 'session', label, sub: s.mode === 'acceptEdits' ? "권한 모드가 '수정 자동 허용'으로 바뀝니다" : '' });
+    } else if (s.type === 'addDirectories' && Array.isArray(s.directories) && s.directories.length) {
+      out.push({ index, scope: 'session', label: '이 세션 동안 이 폴더도 작업 폴더로', sub: s.directories.join(', ') });
+    }
+  });
+  return out;
 }
 
 function addPermCard(p) {
@@ -377,8 +522,13 @@ function addPermCard(p) {
   } else {
     actions.append(h('button', { class: 'btn ok', onclick: () => answer('allow') }, '허용'));
   }
+  // "Allow from now on": the choices open under the buttons.
+  const choices = p.toolName === 'AskUserQuestion' ? [] : alwaysChoices(p);
+  const list = h('div', { class: 'always-list hidden' }, ...choices.map((c) => h('button', { class: 'opt-row', onclick: () => answer('allow', { always: { scope: c.scope, index: c.index } }) },
+    h('span', { class: 'check' }, '✓'), h('div', { class: 'grow' }, h('div', { class: 'main' }, c.label), c.sub ? h('div', { class: 'sub' }, c.sub) : null))));
+  if (choices.length) actions.append(h('button', { class: 'btn', onclick: () => list.classList.toggle('hidden') }, '계속 허용…'));
   actions.append(h('button', { class: 'btn danger', onclick: () => answer('deny') }, '거부'));
-  const card = h('div', { class: 'perm' }, h('h4', null, '승인 요청 · ' + p.toolName), h('div', { class: 'detail' }, permDetail(p)), actions);
+  const card = h('div', { class: 'perm' }, h('h4', null, '승인 요청 · ' + p.toolName), h('div', { class: 'detail' }, permDetail(p)), actions, choices.length ? list : null);
   // Keyboard (wide screens): Y allows, N denies the oldest open request.
   // AskUserQuestion needs a choice first, so Y does not answer it.
   card.answer = answer; card.simple = p.toolName !== 'AskUserQuestion'; card.toolUseId = p.toolUseId;
@@ -396,8 +546,10 @@ function resolvePerm(e) {
   // Run time starts when the tool is allowed, not when approval was asked.
   const tool = card.toolUseId && state.toolCards.get(card.toolUseId);
   if (tool && e.behavior === 'allow' && tool.classList.contains('running')) tool.dataset.start = String(e.ts || Date.now());
-  const label = { allow: '허용함', deny: '거부함', cancelled: '취소됨', dropped: '세션 종료로 무효' }[e.behavior] || e.behavior;
+  const label = ({ allow: '허용함', deny: '거부함', cancelled: '취소됨', dropped: '세션 종료로 무효' }[e.behavior] || e.behavior)
+    + (e.always === 'session' ? ' · 이 세션 동안 계속' : e.always === 'folder' ? ' · 이 폴더에서 계속' : '');
   $('.actions', card).replaceWith(h('div', { class: 'verdict' }, label));
+  const list = $('.always-list', card); if (list) list.remove();
 }
 
 function onEvent(e) {
@@ -427,14 +579,22 @@ function onEvent(e) {
     case 'file_reverted':
       sys(`↶ ${baseName(e.path)} ${e.removed ? '휴지통으로 옮김 (이 대화에서 새로 만든 파일)' : '대화 시작 전 내용으로 되돌림'}`);
       refreshOpenTabs([e.path]); break;
+    case 'restored': {
+      setStatus('starting');
+      const more = (e.interrupted ? ' 하던 작업은 중간에 끊겼으니, 이어서 하려면 메시지를 보내세요.' : '')
+        + (e.droppedApprovals ? ` 승인 대기 ${e.droppedApprovals}건은 취소되었습니다.` : '');
+      sys('↻ 브리지가 다시 시작되어 이 대화를 자동으로 이어서 열었습니다.' + more);
+      refreshSessions(); break;
+    }
     case 'exited':
+      if (e.restarting) { setStatus('exited'); sys('브리지가 다시 시작되는 중입니다. 이 대화는 다시 켜지면 자동으로 이어집니다.'); break; }
       setStatus('exited');
       log().append(h('div', { class: 'sys' }, `세션 종료됨 (code ${e.code}) `,
         h('button', { class: 'btn small', onclick: () => resumeSession(state.sessionId) }, '이어가기')));
       break;
     case 'stderr':
       if (/dangerously-skip-permissions cannot be used with root/.test(e.text)) {
-        sys('권한 무시 모드는 Claude가 root 권한에서 실행을 거부합니다. 다른 권한 모드로 새 세션을 시작하세요.', 'err');
+        sys('모든 권한 허용 모드는 Claude가 root 계정에서 거부합니다. 권한 모드에서 실행 계정을 일반 사용자로 고른 뒤 새 세션을 시작하세요.', 'err');
       } else if (e.text.trim()) sys(e.text.trim().slice(0, 500), 'err');
       break;
     case 'bridge_error': sys('브리지 오류: ' + e.message, 'err'); break;
@@ -448,9 +608,20 @@ function onEvent(e) {
 function onClaude(m, ts) {
   if (m.type === 'system' && m.subtype === 'init') {
     if (state.cur && !state.cur.resolvedModel) { state.cur.resolvedModel = m.model; renderChips(); }
+    if (Array.isArray(m.slash_commands)) slash.list = m.slash_commands;
     return;
   }
+  if (m.type === 'system' && m.subtype === 'status' && m.status === 'compacting') { sys('대화를 압축하는 중…'); return; }
+  if (m.type === 'system' && m.subtype === 'compact_boundary') {
+    const md = m.compact_metadata || {};
+    const k = (n) => (n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n));
+    sys('대화를 압축했습니다' + (md.pre_tokens && md.post_tokens ? ` (${k(md.pre_tokens)} → ${k(md.post_tokens)} 토큰)` : '') + (md.trigger === 'auto' ? ' · 자동' : ''));
+    return;
+  }
+  if (m.parent_tool_use_id && (m.type === 'assistant' || m.type === 'user') && addSubStep(m)) return;
   if (m.type === 'assistant') {
+    // After /compact the CLI sends the kept recent messages again, with the same uuid.
+    if (m.uuid) { if (state.seenUuids.has(m.uuid)) return; state.seenUuids.add(m.uuid); }
     for (const c of m.message.content || []) {
       if (c.type === 'text' && c.text.trim()) log().append(h('div', { class: 'msg assistant' }, renderMarkdown(c.text)));
       else if (c.type === 'tool_use') addToolCard(c, ts);
@@ -482,7 +653,7 @@ async function connect(id) {
   state.sessionId = id; store('pocketSession', id);
   if (state.mcp && state.mcp.sessionId !== id) resetMcp();
   state.lastSeq = 0; state.reconnectNoted = false; state.title = null;
-  state.toolCards.clear(); state.permCards.clear();
+  state.toolCards.clear(); state.permCards.clear(); state.subSteps.clear(); state.todos = null; state.seenUuids.clear();
   log().replaceChildren(); updateEmpty();
   $('#btn-changes').classList.remove('hidden'); chg.data = null;
   setHeader('불러오는 중…', '');
@@ -493,6 +664,7 @@ async function connect(id) {
     if (id !== state.sessionId) return;
     state.sessionCwd = s.cwd; state.title = s.title;
     state.cur = { model: s.model, resolvedModel: s.resolvedModel, effort: s.effort, permissionMode: s.permissionMode };
+    state.curRunAs = s.runAs || null;
     renderChips();
     setHeader(s.title || '새 대화', s.cwd);
     // Wide: the file pane follows the session's folder unless already inside it.
@@ -512,7 +684,7 @@ function startNew(cwd) {
   state.sessionId = null; store('pocketSession', null);
   resetMcp();
   state.cur = null; state.title = null; state.sessionCwd = null;
-  state.toolCards.clear(); state.permCards.clear();
+  state.toolCards.clear(); state.permCards.clear(); state.subSteps.clear(); state.todos = null; state.seenUuids.clear();
   state.newCwd = cwd || state.newCwd || state.info.defaultCwd;
   log().replaceChildren();
   $('#btn-changes').classList.add('hidden'); chg.data = null;
@@ -549,6 +721,17 @@ async function renderHistory(id) {
 // The event stream authenticates with a one-time ticket (EventSource cannot send
 // headers). Browser auto-reconnect is disabled: on any error we close the stream,
 // re-verify the server, get a fresh ticket and resume from the last event seen.
+// The bridge stopped answering while the app is open (Android ended Termux, or it
+// crashed): after 10 s the app starts it again, at most once a minute. The app checks
+// first that nothing answers on the port, and reloads this page when the bridge is back.
+function reviveBridge() {
+  if (!NATIVE || !NATIVE.bridgeGone || !state.downSince) return;
+  if (Date.now() - state.downSince < 10000 || Date.now() - (state.reviveAt || 0) < 60000) return;
+  state.reviveAt = Date.now();
+  sys('브리지가 응답하지 않아 다시 켜는 중…');
+  NATIVE.bridgeGone();
+}
+
 async function openStream(id) {
   if (id !== state.sessionId) return;
   let ticket;
@@ -561,13 +744,18 @@ async function openStream(id) {
       scrollDown(true);
       return;
     }
-    if (!state.reconnectNoted) { sys('브리지 연결 대기 중… (' + e.message + ')', 'err'); state.reconnectNoted = true; }
+    if (e.status === 503 && e.body && e.body.restoring) {
+      if (!state.restoreNoted) { sys('브리지가 다시 시작되어 이 대화를 여는 중…'); state.restoreNoted = true; }
+    } else {
+      if (!state.reconnectNoted) { sys('브리지 연결 대기 중… (' + e.message + ')', 'err'); state.reconnectNoted = true; state.downSince = Date.now(); }
+      reviveBridge();
+    }
     state.reconnectTimer = setTimeout(() => openStream(id), 3000);
     return;
   }
   if (id !== state.sessionId) return;
   const es = new EventSource(`/api/sessions/${id}/events?${q({ since: state.lastSeq, ticket })}`);
-  es.onopen = () => { if (state.reconnectNoted) { sys('다시 연결됨'); state.reconnectNoted = false; } };
+  es.onopen = () => { state.downSince = 0; state.restoreNoted = false; if (state.reconnectNoted) { sys('다시 연결됨'); state.reconnectNoted = false; } };
   es.onmessage = (ev) => {
     try {
       const e = JSON.parse(ev.data);
@@ -790,23 +978,26 @@ function insertText(t) { const i = $('#input'); i.value = (i.value ? i.value.rep
 
 async function newSession(cwd) {
   const body = { cwd, permissionMode: prefs.mode || 'manual' };
+  if (state.info && state.info.runAs && state.info.runAs.choice) body.runAs = runAsNow();
+  if (body.runAs === 'root' && body.permissionMode === 'bypassPermissions') body.permissionMode = 'manual';
   if (prefs.model && prefs.model !== 'default') body.model = prefs.model;
   if (prefs.effort) body.effort = prefs.effort;
   const s = await api('POST', '/api/sessions', body);
   await connect(s.id);
 }
 
-async function resumeSession(id, quiet) {
+async function resumeSession(id, quiet, cwd) {
   try {
     const live = await api('GET', '/api/sessions').then((r) => r.sessions.find((s) => s.id === id)).catch(() => null);
     // Keep the model / effort / mode the session had (or the defaults for a past one).
     const was = live || (id === state.sessionId && state.cur) || {};
-    const body = { cwd: live ? live.cwd : (state.sessionCwd || state.histCwd || state.info.defaultCwd), resume: id,
+    const body = { cwd: live ? live.cwd : (cwd || state.sessionCwd || state.histCwd || state.info.defaultCwd), resume: id,
       permissionMode: was.permissionMode || prefs.mode || 'manual' };
     const model = was.model || prefs.model; const effort = was.effort || prefs.effort;
     if (model && model !== 'default') body.model = model;
     if (effort) body.effort = effort;
-    if (body.permissionMode === 'bypassPermissions') body.permissionMode = 'manual';
+    if (state.info && state.info.runAs && state.info.runAs.choice) body.runAs = (live && live.runAs) || (id === state.sessionId && state.curRunAs) || runAsNow();
+    if (body.permissionMode === 'bypassPermissions' && (body.runAs || runAsNow()) === 'root') body.permissionMode = 'manual';
     const s = await api('POST', '/api/sessions', body);
     await connect(s.id);
   } catch (e) { if (quiet) throw e; toast('이어가기 실패: ' + e.message); }
@@ -823,7 +1014,7 @@ function renameSheet(m, name) {
       toast(r.name ? '이름을 바꿨습니다' : '원래 이름으로 돌렸습니다');
       // A running one says so itself (renamed event); a past one open on screen gets it here.
       if (state.sessionId === s.id && !m.live) { state.title = r.name || s.preview; $('#session-label').textContent = state.title || '새 대화'; }
-      refreshSessions();
+      if (hs.q) runSearch(hs.q); else refreshSessions(); // search results show the change too
     } catch (e) { toast(e.message); }
   };
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); save(input.value); } if (e.key === 'Escape') closeSheet(); });
@@ -895,7 +1086,7 @@ function sessMenuSheet() {
         toast('목록에서 지웠습니다');
         if (state.sessionId === s.id) startNew();
       } catch (e) { toast(e.body && e.body.live ? '실행 중인 세션입니다. 먼저 세션을 종료하세요.' : e.message); }
-      refreshSessions();
+      if (hs.q) runSearch(hs.q); else refreshSessions(); // search results show the change too
     }, true));
   }
   return out;
@@ -927,6 +1118,7 @@ async function refreshSessions() {
       return row;
     }) : [h('div', { class: 'empty-note' }, '실행 중인 세션 없음')]));
   } catch (e) { toast(e.message); }
+  if (hs.q) { renderSearch(); return; }
   try {
     const { sessions } = await api('GET', '/api/history?' + q({ cwd, limit: 40 }));
     if (seq !== refreshSeq) return;
@@ -942,6 +1134,68 @@ async function refreshSessions() {
   } catch (e) { $('#hist-list').replaceChildren(h('div', { class: 'empty-note' }, e.message)); }
 }
 
+// ------------------------------------------------------------------ search past conversations
+
+const hs = { q: '', seq: 0, timer: null, data: null, busy: false };
+function markHit(text, needle) {
+  const t = String(text || '');
+  const i = needle ? t.toLowerCase().indexOf(needle.toLowerCase()) : -1;
+  if (i < 0) return [t];
+  return [t.slice(0, i), h('mark', null, t.slice(i, i + needle.length)), t.slice(i + needle.length)];
+}
+async function runSearch(qv) {
+  hs.q = qv;
+  const seq = ++hs.seq;
+  hs.busy = true; renderSearch();
+  try {
+    const r = await api('GET', '/api/history/search?' + q({ q: qv, limit: 40 }));
+    if (seq !== hs.seq) return;
+    hs.data = r;
+  } catch (e) { if (seq === hs.seq) hs.data = { error: e.message }; }
+  if (seq === hs.seq) { hs.busy = false; renderSearch(); }
+}
+function renderSearch() {
+  const r = hs.data;
+  $('#hist-cwd').textContent = hs.busy ? `'${hs.q}' 찾는 중…`
+    : r && r.error ? '검색 실패'
+      : r ? `'${hs.q}' · 모든 폴더 · ${r.results.length}개` + (r.partial === 'limit' ? ' (앞의 것만 표시)' : r.partial ? ` (최근 ${r.scanned}개 대화까지만 찾음)` : '') : '';
+  if (hs.busy && !r) { $('#hist-list').replaceChildren(); return; }
+  if (!r) return;
+  if (r.error) { $('#hist-list').replaceChildren(h('div', { class: 'empty-note' }, r.error)); return; }
+  $('#hist-list').replaceChildren(...(r.results.length ? r.results.map((s) => {
+    const more = h('button', { class: 'x', title: '대화 메뉴', 'aria-label': '대화 메뉴', onclick: (ev) => { ev.stopPropagation(); openSessMenu({ live: false, s }, more); } }, '⋯');
+    const open = () => { if (s.live) connect(s.id); else resumeSession(s.id, false, s.cwd); closeOverlays(); };
+    const where = [s.cwd ? baseName(s.cwd) : null, fmtAgo(s.mtime), s.hits > 1 ? s.hits + '곳' : null, s.live ? '실행 중' : null].filter(Boolean).join(' · ');
+    const row = h('div', { class: 'row search-row' + (s.id === state.sessionId ? ' current' : ''), onclick: open },
+      h('div', { class: 'grow' },
+        h('div', { class: 'main' }, ...markHit(s.name || s.preview || '(내용 없음)', hs.q)),
+        s.snippet && s.role !== 'name' ? h('div', { class: 'snippet' }, h('span', { class: 'who' }, s.role === 'user' ? '나' : 'Claude'), ...markHit(s.snippet, hs.q)) : null,
+        h('div', { class: 'sub' }, where)),
+      more);
+    longPress(row, () => openSessMenu({ live: false, s }, more));
+    return row;
+  }) : [h('div', { class: 'empty-note' }, '찾은 대화가 없습니다')]));
+}
+function clearSearch() {
+  hs.q = ''; hs.data = null; hs.seq++; clearTimeout(hs.timer);
+  $('#hist-q').value = ''; $('#hist-q-clear').classList.add('hidden');
+  refreshSessions();
+}
+$('#hist-q').addEventListener('input', (e) => {
+  if (e.isComposing) return; // Korean: search when the syllable is done
+  const v = e.target.value.trim();
+  $('#hist-q-clear').classList.toggle('hidden', !e.target.value);
+  clearTimeout(hs.timer);
+  if (v.length < 2) { if (hs.q) clearSearch(); return; }
+  hs.timer = setTimeout(() => runSearch(v), 450);
+});
+$('#hist-q').addEventListener('compositionend', (e) => e.target.dispatchEvent(new Event('input')));
+$('#hist-q').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') clearSearch();
+  if (e.key === 'Enter' && !e.isComposing) { const v = e.target.value.trim(); if (v.length >= 2) { clearTimeout(hs.timer); runSearch(v); } e.target.blur(); }
+});
+$('#hist-q-clear').addEventListener('click', clearSearch);
+
 // ------------------------------------------------------------------ model, effort, permission mode
 
 const EFFORT_KO = { low: '낮음', medium: '중간', high: '높음', xhigh: '매우 높음', max: '최대' };
@@ -950,7 +1204,15 @@ const MODES = [
   { id: 'acceptEdits', short: '편집 자동', name: '편집 자동 승인', desc: '파일 수정은 바로 하고, 명령 실행은 묻습니다' },
   { id: 'plan', short: '계획', name: '계획 모드', desc: '살펴보고 계획만 세웁니다. 아무것도 바꾸지 않습니다' },
   { id: 'auto', short: '자동', name: '자동', desc: 'Claude가 판단해 진행하고, 위험해 보이는 것만 묻습니다' },
+  { id: 'bypassPermissions', short: '모두 허용', name: '모든 권한 허용', desc: '하나도 묻지 않고 바로 실행합니다. 지우기 같은 되돌리기 어려운 명령도 그대로 하니 주의하세요', userOnly: true },
 ];
+// Who Claude runs as: the open session's, or what a new session would use.
+function runAsNow() {
+  if (state.sessionId && state.status !== 'exited' && state.curRunAs) return state.curRunAs;
+  const ra = state.info && state.info.runAs;
+  if (!ra) return 'user';
+  return ra.choice ? (prefs.runAs || ra.default) : ra.default;
+}
 const modeInfo = (id) => MODES.find((m) => m.id === id) || { id, short: id, name: id, desc: '' };
 
 // What the chips show: the open session's settings, or the defaults for a new one.
@@ -1103,6 +1365,7 @@ function modeSheet() {
   const live = Boolean(state.sessionId && state.status !== 'exited');
   const out = [h('div', { class: 'sheet-title' }, '권한 모드', h('span', { class: 'muted' }, live ? '바로 적용' : '새 세션에 적용'))];
   for (const m of MODES) {
+    if (m.userOnly && runAsNow() === 'root' && cur.permissionMode !== m.id) continue;
     out.push(h('button', { class: 'opt-row' + (cur.permissionMode === m.id ? ' sel' : ''), onclick: async () => {
       if (cur.permissionMode !== m.id && await applySetting({ permissionMode: m.id })) renderSheet();
     } }, h('span', { class: 'check' }, cur.permissionMode === m.id ? '✓' : ''),
@@ -1110,6 +1373,22 @@ function modeSheet() {
   }
   if (cur.permissionMode && !MODES.some((m) => m.id === cur.permissionMode)) {
     out.push(h('div', { class: 'sheet-note' }, '지금 모드: ' + cur.permissionMode));
+  }
+  const ra = state.info && state.info.runAs;
+  if (ra && ra.choice) {
+    const who = runAsNow();
+    out.push(h('div', { class: 'sheet-title' }, 'Claude 실행 계정', h('span', { class: 'muted' }, live ? '이 세션: ' + (who === 'root' ? 'root' : '일반 사용자') : '새 세션에 적용')));
+    if (live) out.push(h('div', { class: 'sheet-note' }, '실행 계정은 새 세션부터 바꿀 수 있습니다.'));
+    else {
+      for (const [id, name, desc] of [['user', '일반 사용자 (' + (ra.user || 'uid 1000') + ')', '권장. 모든 권한 허용 모드를 쓸 수 있습니다. apt 같은 root 전용 명령은 앱 터미널에서 직접 하세요'],
+        ['root', 'root', 'apt 설치처럼 root가 필요한 일을 Claude가 직접 합니다. 모든 권한 허용 모드는 쓸 수 없습니다']]) {
+        out.push(h('button', { class: 'opt-row' + (who === id ? ' sel' : ''), onclick: () => {
+          prefs.runAs = id;
+          if (id === 'root' && prefs.mode === 'bypassPermissions') prefs.mode = 'manual';
+          savePrefs(); renderChips(); renderSheet();
+        } }, h('span', { class: 'check' }, who === id ? '✓' : ''), h('div', { class: 'grow' }, h('div', { class: 'main' }, name), h('div', { class: 'sub' }, desc))));
+      }
+    }
   }
   return out;
 }
@@ -3068,8 +3347,8 @@ async function start() {
   if (state.pendingOpen) { const id = state.pendingOpen; state.pendingOpen = null; connect(id); return; } // a tapped notification
   const last = load('pocketSession');
   if (last) {
-    const s = await api('GET', '/api/sessions/' + last).catch(() => null);
-    if (s && s.status !== 'exited') { connect(last); return; }
+    const s = await api('GET', '/api/sessions/' + last).catch((e) => (e.status === 503 ? { restoring: true } : null));
+    if (s && (s.restoring || s.status !== 'exited')) { connect(last); return; }
   }
   startNew(state.info.defaultCwd);
   if (isWide()) { if (paneOpen('right')) openDir(currentCwd()); if (paneOpen('left')) refreshSessions(); }
@@ -3165,6 +3444,60 @@ window.pocketOnVoice = function (r) {
   voiceUi(false);
   if (r.message) toast(r.message);
 };
+// ------------------------------------------------------------------ slash commands
+
+// "/" at the start of the box offers the CLI's commands. The usual ones come first, in
+// words; commands that only make sense in the terminal (or have a button here) are left out.
+const SLASH_KO = {
+  compact: '대화 압축 (긴 대화를 요약해 이어가기)', context: '지금 대화가 쓰는 토큰 보기', usage: '요금제 사용량',
+  clear: '대화 내용 비우고 새로 시작', init: '이 폴더용 CLAUDE.md 만들기', recap: '지금까지 한 일 요약',
+  'code-review': '바뀐 코드 검토', 'security-review': '보안 검토', review: '코드 검토', simplify: '바뀐 코드 정리',
+  debug: '문제 원인 찾기', verify: '바뀐 것이 실제로 되는지 확인', batch: '여러 작업 한꺼번에', loop: '정해진 간격으로 반복',
+  insights: '사용 기록 분석', goal: '목표 정하고 끝까지 진행',
+};
+const SLASH_FIRST = ['compact', 'context', 'usage', 'clear', 'recap', 'init', 'code-review', 'review', 'security-review', 'simplify', 'debug', 'verify'];
+const SLASH_HIDE = new Set(['color', 'config', 'focus', 'heapdump', 'fast', 'effort', 'model', 'output-style', 'agents', 'mcp',
+  'reload-plugins', 'reload-skills', 'import', 'design-consent', 'design-revoke', 'auto-mode-setup', 'team-onboarding',
+  'extra-usage', 'usage-credits', 'rename', 'login', 'logout', 'exit', 'quit', 'resume', 'theme', 'vim', 'terminal-setup',
+  'ide', 'permissions', 'hooks', 'memory', 'status', 'statusline', 'doctor', 'bug', 'feedback', 'upgrade', 'privacy-settings',
+  'release-notes', 'ultrareview', 'list-agents', 'autocompact', 'skill-doctor', 'advisor']);
+const slash = { list: [], sel: 0, shown: [] };
+async function loadCommands() { try { const r = await api('GET', '/api/commands'); if (!slash.list.length) slash.list = r.commands || []; } catch { /* none yet */ } }
+function slashMatches(word) {
+  const w = word.toLowerCase();
+  const usable = slash.list.filter((c) => !SLASH_HIDE.has(c) && !c.startsWith('_') && !/^workflow-/.test(c));
+  const rank = (c) => { const i = SLASH_FIRST.indexOf(c); return i >= 0 ? i : 100 + (c.includes(':') ? 50 : 0); };
+  const hits = usable.filter((c) => c.toLowerCase().startsWith(w) || (w.length > 1 && c.toLowerCase().includes(w)));
+  return hits.sort((a, b) => (Number(!a.toLowerCase().startsWith(w)) - Number(!b.toLowerCase().startsWith(w))) || rank(a) - rank(b) || a.localeCompare(b)).slice(0, 8);
+}
+function slashUpdate() {
+  const v = $('#input').value;
+  const m = /^\/([^\s]*)$/.exec(v);
+  const pop = $('#slash-pop');
+  slash.shown = m ? slashMatches(m[1]) : [];
+  if (!slash.shown.length) { pop.classList.add('hidden'); return; }
+  slash.sel = Math.min(slash.sel, slash.shown.length - 1);
+  pop.replaceChildren(...slash.shown.map((c, i) => h('button', { class: 'slash-row' + (i === slash.sel ? ' sel' : ''), role: 'option',
+    onmousedown: (e) => e.preventDefault(), onclick: () => slashPick(c) },
+  h('span', { class: 'slash-name' }, '/' + c), SLASH_KO[c] ? h('span', { class: 'slash-desc' }, SLASH_KO[c]) : null)));
+  pop.classList.remove('hidden');
+}
+function slashPick(c) {
+  const i = $('#input');
+  i.value = '/' + c + ' ';
+  $('#slash-pop').classList.add('hidden'); slash.shown = [];
+  autosize(); i.focus();
+}
+$('#input').addEventListener('input', () => { slash.sel = 0; slashUpdate(); });
+$('#input').addEventListener('focus', () => { if (!slash.list.length) loadCommands().then(slashUpdate); });
+$('#input').addEventListener('blur', () => setTimeout(() => $('#slash-pop').classList.add('hidden'), 150));
+$('#input').addEventListener('keydown', (e) => {
+  if (!slash.shown.length || $('#slash-pop').classList.contains('hidden')) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); slash.sel = (slash.sel + (e.key === 'ArrowDown' ? 1 : -1) + slash.shown.length) % slash.shown.length; slashUpdate(); }
+  else if (e.key === 'Tab' || (e.key === 'Enter' && !e.isComposing && !e.shiftKey)) { e.preventDefault(); e.stopImmediatePropagation(); slashPick(slash.shown[slash.sel]); }
+  else if (e.key === 'Escape') { e.preventDefault(); $('#slash-pop').classList.add('hidden'); slash.shown = []; }
+});
+
 // Ctrl+Enter always sends. On wide screens (physical keyboard, e.g. DeX) plain Enter
 // sends and Shift+Enter adds a line; on the phone Enter stays a new line.
 // isComposing: Enter that finishes a Korean IME syllable must not send.

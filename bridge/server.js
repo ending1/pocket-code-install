@@ -21,7 +21,9 @@ const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
-const VERSION = '0.16.2';
+const VERSION = '0.17.0';
+// The updater runs a downloaded server with --self-check: load everything, start nothing.
+const SELF_CHECK = process.argv[2] === '--self-check';
 
 const CONFIG = {
   host: process.env.POCKET_HOST || '127.0.0.1',
@@ -43,7 +45,44 @@ const CONFIG = {
   maxEventBytes: 8 * 1024 * 1024, // replay buffer per session
   maxClientBacklog: 4 * 1024 * 1024, // drop an SSE client that falls this far behind
   maxLiveSessions: Number(process.env.POCKET_MAX_SESSIONS) || 4,
+  // Sessions open when the bridge stopped are resumed when it starts again (POCKET_RESTORE=0: off).
+  restore: process.env.POCKET_RESTORE !== '0',
+  // On the phone the bridge runs as root inside proot. Claude itself runs as the normal user
+  // (uid 1000) unless a session asks for root (POCKET_RUN_AS=root makes root the default).
+  runAs: process.env.POCKET_RUN_AS === 'root' ? 'root' : 'user',
 };
+
+// ---------------------------------------------------------------- who Claude runs as
+//
+// Claude refuses its "skip all permission checks" mode as root (process.getuid() === 0). In
+// proot every file shows as owned by whoever asks, so the normal user still reads and writes
+// everything (git, ssh keys, /root) and only root-only programs (dpkg, apt) refuse. proot also
+// keeps a process from becoming root again. So this changes Claude's checks, not file access:
+// Android's app sandbox stays the real boundary. Checked on the emulator 2026-12-06.
+function inProot() {
+  if (process.env.POCKET_IN_PROOT === '1') return true;
+  try {
+    const tp = Number((/TracerPid:\s*(\d+)/.exec(fs.readFileSync('/proc/self/status', 'utf8')) || [])[1]);
+    if (!tp) return false;
+    let comm = ''; let exe = '';
+    try { comm = fs.readFileSync(`/proc/${tp}/comm`, 'utf8').trim(); } catch { /* hidden */ }
+    try { exe = fs.readlinkSync(`/proc/${tp}/exe`); } catch { /* hidden */ }
+    // Termux runs proot through Android's linker.
+    return /^(proot|linker64|linker)$/.test(comm) || /(\/proot|\/linker64)$/.test(exe);
+  } catch { return false; }
+}
+const CLAUDE_USER = (() => {
+  if (typeof process.getuid !== 'function' || process.getuid() !== 0 || !inProot()) return null;
+  const uid = Number(process.env.POCKET_CLAUDE_UID) || 1000;
+  try {
+    const line = fs.readFileSync('/etc/passwd', 'utf8').split('\n').find((l) => l.split(':')[2] === String(uid));
+    if (!line) return null; // no such account: keep root rather than run without a name
+    const f = line.split(':');
+    return { uid, gid: Number(f[3]) || uid, name: f[0] };
+  } catch { return null; }
+})();
+const BRIDGE_IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
+const USER_NOTE = '이 세션의 Claude는 일반 사용자 계정으로 실행됩니다. 파일은 그대로 읽고 쓸 수 있지만 apt, dpkg 같은 root 전용 명령은 실패합니다. 그런 명령이 꼭 필요하면 직접 실행하지 말고, 사용자에게 Pocket Code 앱의 터미널(>_)에서 실행해 달라고 정확한 명령을 알려 주세요.';
 
 const PERMISSION_MODES = new Set(['acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan']);
 const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -225,8 +264,10 @@ async function readJson(req, limit = CONFIG.maxJsonBytes) {
 const sessions = new Map(); // id -> Session
 
 class Session {
-  constructor({ cwd, resume, model, effort, permissionMode, previous }) {
+  constructor({ cwd, resume, model, effort, permissionMode, previous, runAs }) {
     this.id = resume || crypto.randomUUID();
+    // 'user' or 'root' (only means something on the phone, where the bridge is root).
+    this.runAs = CLAUDE_USER ? (runAs === 'root' || runAs === 'user' ? runAs : CONFIG.runAs) : (BRIDGE_IS_ROOT ? 'root' : 'user');
     this.cwd = cwd;
     this.resumed = Boolean(resume);
     this.model = model || null; // what was asked for (an alias such as "opus" or a full name)
@@ -234,6 +275,8 @@ class Session {
     this.applied = {}; // what the CLI says it runs with: { model, effort } (from get_settings)
     this.title = null; // first user message, shown in the session list
     this.permissionMode = permissionMode || CONFIG.permissionMode;
+    // Claude refuses to skip all permission checks as root.
+    if (this.runsAsRoot() && this.permissionMode === 'bypassPermissions') this.rootBypass = true;
     this.status = 'starting'; // starting | idle | busy | exited
     this.createdAt = Date.now();
     this.lastActivity = Date.now();
@@ -272,26 +315,39 @@ class Session {
     if (this.resumed) args.push('--resume', this.id); else args.push('--session-id', this.id);
     if (this.model) args.push('--model', this.model);
     if (this.effort) args.push('--effort', this.effort);
+    const asUser = Boolean(CLAUDE_USER) && this.runAs === 'user';
+    // Not root: "skip all permission checks" can be chosen later in the session too.
+    if (asUser || !BRIDGE_IS_ROOT) args.push('--allow-dangerously-skip-permissions');
+    if (asUser) args.push('--append-system-prompt', USER_NOTE);
 
-    this.proc = spawn(CONFIG.claudeBin, args, {
-      cwd: this.cwd,
-      // File checkpoints: lets the app list Claude's changes and put files back (rewind_files).
-      env: { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: 'true' },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
+    // File checkpoints: lets the app list Claude's changes and put files back (rewind_files).
+    const env = { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: 'true' };
+    const opts = { cwd: this.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] };
+    if (asUser) {
+      // HOME stays /root: the same Claude login, settings, history and project files.
+      Object.assign(opts, { uid: CLAUDE_USER.uid, gid: CLAUDE_USER.gid });
+      Object.assign(env, { USER: CLAUDE_USER.name, LOGNAME: CLAUDE_USER.name });
+    }
+    this.proc = spawn(CONFIG.claudeBin, args, opts);
     this.proc.on('error', (e) => this.push({ kind: 'bridge_error', message: 'spawn failed: ' + e.message }));
     readline.createInterface({ input: this.proc.stdout }).on('line', (l) => this.onLine(l));
     this.proc.stderr.on('data', (d) => this.push({ kind: 'stderr', text: d.toString('utf8').slice(0, 4000) }));
     this.proc.on('exit', (code, signal) => {
       this.status = 'exited';
       this.exitCode = code;
+      // Android killing all of Termux kills the CLI a moment before the bridge: keep such a
+      // session in live.json for a few seconds, so it is restored if the bridge dies too.
+      if (signal && !this.closing && !shuttingDown) { this.killedAt = Date.now(); setTimeout(saveLive, LIVE_KEEP_KILLED_MS + 100).unref(); }
+      saveLive();
       for (const [rid] of this.pending) this.push({ kind: 'permission_resolved', requestId: rid, behavior: 'dropped' });
       this.pending.clear();
       // Our own control requests will never be answered now.
       const own = [...this.ownRequests.values()];
       this.ownRequests.clear();
       for (const cb of own) { try { cb({ subtype: 'error', error: 'session exited' }); } catch { /* ignore */ } }
-      this.push({ kind: 'exited', code, signal });
+      // When the bridge itself stops, say whether the session comes back on its own.
+      const restarting = shuttingDown && CONFIG.restore && !this.closing && !this.fresh();
+      this.push(restarting ? { kind: 'exited', code, signal, restarting: true } : { kind: 'exited', code, signal });
       log('session', this.id, 'exited', code, signal);
     });
     this.proc.stdin.on('error', () => { /* process gone; exit handler reports it */ });
@@ -299,6 +355,7 @@ class Session {
     this.control({ subtype: 'initialize' }, (resp) => {
       if (this.status === 'exited') return;
       if (this.status === 'starting') this.status = 'idle';
+      saveLive();
       const r = resp.response || {};
       if (Array.isArray(r.models)) saveModels(r.models);
       if (r.current_permission_mode) this.permissionMode = normMode(r.current_permission_mode);
@@ -308,6 +365,9 @@ class Session {
   }
 
   alive() { return this.status !== 'exited' && this.proc && !this.proc.stdin.destroyed; }
+
+  // Nothing said in it yet (a new session): there is no transcript to resume.
+  fresh() { return !this.resumed && this.prompts.length === 0; }
 
   write(obj) {
     if (!this.alive()) throw new HttpError(409, 'session has exited');
@@ -368,9 +428,13 @@ class Session {
     return this.summary();
   }
 
+  // The CLI runs as root: as root on a PC/WSL bridge, or a phone session that asked for root.
+  runsAsRoot() { return CLAUDE_USER ? this.runAs === 'root' : BRIDGE_IS_ROOT; }
+
   async applySettingsInner(b) {
     if (b.permissionMode != null) {
       if (!PERMISSION_MODES.has(b.permissionMode)) throw new HttpError(400, 'bad permissionMode');
+      if (b.permissionMode === 'bypassPermissions' && this.runsAsRoot()) throw new HttpError(400, 'skipping all permission checks needs the normal user, not root');
       const r = await this.controlP({ subtype: 'set_permission_mode', mode: b.permissionMode });
       this.permissionMode = normMode(r.mode || b.permissionMode);
     }
@@ -453,6 +517,7 @@ class Session {
 
     if (m.type === 'system' && m.subtype === 'init') {
       this.info = { claudeSessionId: m.session_id, model: m.model, cwd: m.cwd, permissionMode: m.permissionMode, tools: m.tools };
+      if (Array.isArray(m.slash_commands)) saveCommands(m.slash_commands);
     }
     if (m.type === 'system' && typeof m.permissionMode === 'string' && normMode(m.permissionMode) !== this.permissionMode) {
       this.permissionMode = normMode(m.permissionMode); // changed by the CLI itself, e.g. on leaving plan mode
@@ -463,6 +528,7 @@ class Session {
       this.turns++;
       this.lastResult = { n: this.turns, ok: m.subtype === 'success' && !m.is_error, subtype: m.subtype || null,
         text: typeof m.result === 'string' ? m.result.slice(0, 400) : '', ms: m.duration_ms || null, ts: Date.now() };
+      saveLive();
     }
     this.push({ kind: 'claude', data: m });
   }
@@ -491,23 +557,27 @@ class Session {
     if (!this.title) this.title = text.trim() ? text.slice(0, 120) : `사진 ${imgs.length}장`;
     this.status = 'busy';
     this.lastActivity = Date.now();
+    saveLive();
     const ev = { kind: 'user_sent', text, id };
     if (imgs.length) ev.images = imgs.length;
     if (typeof attachId === 'string' && /^[A-Za-z0-9_-]{1,40}$/.test(attachId)) ev.attachId = attachId;
     this.push(ev);
   }
 
-  answer(requestId, { behavior, message, updatedInput }) {
+  answer(requestId, { behavior, message, updatedInput, always }) {
     const p = this.pending.get(requestId);
     if (!p) throw new HttpError(404, 'no pending permission request ' + requestId);
     let response;
-    if (behavior === 'allow') response = { behavior: 'allow', updatedInput: updatedInput || p.input };
+    if (behavior === 'allow') {
+      response = { behavior: 'allow', updatedInput: updatedInput || p.input };
+      if (always != null) response.updatedPermissions = alwaysRules(p, always);
+    }
     else if (behavior === 'deny') response = { behavior: 'deny', message: message || 'Denied by user in app' };
     else throw new HttpError(400, 'behavior must be allow or deny');
     this.write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
     this.pending.delete(requestId);
     this.lastActivity = Date.now();
-    this.push({ kind: 'permission_resolved', requestId, behavior });
+    this.push(response.updatedPermissions ? { kind: 'permission_resolved', requestId, behavior, always: always.scope } : { kind: 'permission_resolved', requestId, behavior });
   }
 
   // Stop = stop everything: interrupt the turn, then end commands it left running
@@ -522,6 +592,7 @@ class Session {
   }
 
   close() {
+    if (!shuttingDown) { this.closing = true; saveLive(); }
     if (this.status === 'exited' || !this.proc) return;
     try { this.proc.stdin.end(); } catch { /* ignore */ }
     const p = this.proc;
@@ -532,11 +603,27 @@ class Session {
     return {
       id: this.id, cwd: this.cwd, status: this.status, resumed: this.resumed, title: convNames.get(this.id) || this.title, named: convNames.has(this.id),
       permissionMode: this.permissionMode, model: this.model, resolvedModel: this.applied.model || this.info.model || null,
-      effort: this.applied.effort || this.effort,
+      effort: this.applied.effort || this.effort, runAs: this.runAs,
       createdAt: this.createdAt, lastActivity: this.lastActivity, lastSeq: this.seq,
       pendingPermissions: [...this.pending.values()], exitCode: this.exitCode, clients: this.clients.size,
     };
   }
+}
+
+// "Allow from now on" on an approval: one of the CLI's own suggestions for that request,
+// kept for this session only, or for the folder (the CLI writes .claude/settings.local.json).
+// Only what the CLI suggested is accepted; the page picks it by its index.
+const ALWAYS_TYPES = new Set(['addRules', 'setMode', 'addDirectories']);
+function alwaysRules(p, always) {
+  if (!always || typeof always !== 'object') throw new HttpError(400, 'always must be an object');
+  const scope = always.scope;
+  if (scope !== 'session' && scope !== 'folder') throw new HttpError(400, 'always.scope must be session or folder');
+  const list = Array.isArray(p.suggestions) ? p.suggestions : [];
+  const s = list[always.index];
+  if (!Number.isInteger(always.index) || !s || !ALWAYS_TYPES.has(s.type)) throw new HttpError(400, 'no such suggestion');
+  // A mode or an extra folder only ever lasts for the session; rules may be kept for the folder.
+  if (scope === 'folder' && s.type !== 'addRules') throw new HttpError(400, 'only rules can be kept for the folder');
+  return [{ ...s, destination: scope === 'folder' ? 'localSettings' : 'session' }];
 }
 
 // ---------------------------------------------------------------- child processes
@@ -580,8 +667,88 @@ function killProcs(s) {
 
 function getSession(id) {
   const s = sessions.get(id);
+  // Not back yet after a restart: the app waits and asks again instead of giving up.
+  if (!s && restorePending.has(id)) throw new HttpError(503, 'session is being restored', { restoring: true });
   if (!s) throw new HttpError(404, 'no such session');
   return s;
+}
+
+// ---------------------------------------------------------------- restore after a restart
+
+// Sessions open right now, on disk, so a bridge that is restarted (an update, or Android
+// killing Termux) resumes them. Written on every status change, so it is current also
+// when the bridge dies without a chance to save. Sessions closed on purpose are left out.
+const LIVE_FILE = path.join(CONFIG.stateDir, 'live.json');
+const RESTORE_MAX_AGE_MS = 24 * 3600 * 1000;
+let shuttingDown = false;
+let liveTimer = null;
+const LIVE_KEEP_KILLED_MS = 5000;
+const restorePending = new Map(); // id -> live.json entry, still to be resumed after a restart
+function liveEntries() {
+  const keep = (s) => !s.closing && !s.fresh() && (s.status !== 'exited' || (s.killedAt && Date.now() - s.killedAt < LIVE_KEEP_KILLED_MS));
+  // Not restored yet: kept as they were, so a bridge dying again during the restore loses none.
+  const waiting = [...restorePending.values()].filter((e) => !sessions.has(e.id));
+  return waiting.concat([...sessions.values()].filter(keep).map((s) => ({
+    id: s.id, cwd: s.cwd, model: s.model, effort: s.effort, permissionMode: s.permissionMode, runAs: s.runAs,
+    title: s.title, seq: s.seq, turns: s.turns, lastResult: s.lastResult, rewindNote: s.rewindNote,
+    busy: s.status === 'busy', pending: s.pending.size, ts: Date.now(),
+  })));
+}
+function saveLiveNow() {
+  if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+  try {
+    const tmp = LIVE_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(liveEntries()), { mode: 0o600 });
+    fs.renameSync(tmp, LIVE_FILE);
+  } catch (e) { log('live.json:', e.message); }
+}
+function saveLive() {
+  if (shuttingDown || liveTimer) return;
+  liveTimer = setTimeout(saveLiveNow, 300);
+}
+
+async function restoreSessions() {
+  let list = [];
+  try { list = JSON.parse(fs.readFileSync(LIVE_FILE, 'utf8')); } catch { return; }
+  if (!Array.isArray(list)) return;
+  list = list.filter((e) => e && typeof e.id === 'string' && UUID_RE.test(e.id));
+  for (const e of list) restorePending.set(e.id, e);
+  for (const e of list) {
+    try {
+      if (sessions.has(e.id)) continue;
+      if (!(Date.now() - Number(e.ts) < RESTORE_MAX_AGE_MS)) continue;
+      if ([...sessions.values()].filter((x) => x.status !== 'exited').length >= CONFIG.maxLiveSessions) break;
+      const cwd = await safePath(e.cwd);
+      if (!(await fsp.stat(cwd)).isDirectory()) continue;
+      if (!(await findTranscript(e.id))) continue; // nothing was said in it yet
+      const s = new Session({
+        cwd, resume: e.id,
+        model: MODEL_RE.test(e.model || '') ? e.model : null,
+        effort: EFFORTS.has(e.effort) ? e.effort : null,
+        permissionMode: PERMISSION_MODES.has(e.permissionMode) ? e.permissionMode : null,
+        runAs: e.runAs,
+      });
+      if (s.rootBypass) s.permissionMode = 'manual';
+      // Numbering goes on past what the app saw, so its Last-Event-ID stays usable.
+      s.seq = (Number(e.seq) || 0) + 1000;
+      s.turns = Number(e.turns) || 0; // the app counts finished turns for notifications
+      s.lastResult = e.lastResult && typeof e.lastResult === 'object' ? e.lastResult : null;
+      s.rewindNote = typeof e.rewindNote === 'string' ? e.rewindNote : null;
+      s.history = await readTranscript(e.id).catch(() => ({ found: false, total: 0, items: [] }));
+      const first = s.history.items.find((it) => it.t === 'user');
+      s.title = (typeof e.title === 'string' && e.title) || (first ? first.text.slice(0, 120) : null);
+      if (sessions.has(s.id)) continue; // opened from the app meanwhile
+      sessions.set(s.id, s);
+      s.start();
+      s.push({ kind: 'restored', interrupted: Boolean(e.busy), droppedApprovals: Number(e.pending) || 0 });
+      log('session', s.id, 'restored after a restart in', cwd);
+      // One at a time: several CLIs starting at once are heavy on a phone.
+      await new Promise((r) => setTimeout(r, 1500));
+    } catch (err) { log('restore', e && e.id, err.message); }
+    finally { restorePending.delete(e.id); }
+  }
+  restorePending.clear();
+  saveLive();
 }
 
 // Close idle sessions that nobody watches; they can be resumed later.
@@ -595,6 +762,20 @@ setInterval(() => {
     }
   }
 }, 60 * 1000).unref();
+
+// ---------------------------------------------------------------- slash commands
+
+// The CLI lists its slash commands (its own, skills, the user's) when a turn starts.
+// Kept on disk so the app can offer them before the first message of a new session.
+const COMMANDS_FILE = path.join(CONFIG.stateDir, 'commands.json');
+let COMMANDS = [];
+try { COMMANDS = JSON.parse(fs.readFileSync(COMMANDS_FILE, 'utf8')); if (!Array.isArray(COMMANDS)) COMMANDS = []; } catch { COMMANDS = []; }
+function saveCommands(list) {
+  const clean = [...new Set(list.filter((c) => typeof c === 'string' && /^[A-Za-z0-9][A-Za-z0-9:._-]{0,80}$/.test(c)))].slice(0, 500);
+  if (JSON.stringify(clean) === JSON.stringify(COMMANDS)) return;
+  COMMANDS = clean;
+  try { fs.writeFileSync(COMMANDS_FILE, JSON.stringify(COMMANDS), { mode: 0o600 }); } catch (e) { log('commands.json:', e.message); }
+}
 
 // ---------------------------------------------------------------- models and usage
 
@@ -737,6 +918,93 @@ async function firstUserText(file) {
     }
   } catch { /* unreadable */ } finally { if (fh) await fh.close(); }
   return '';
+}
+
+// ---------------------------------------------------------------- search past conversations
+
+// Looks through the CLI's transcripts, newest first, for what the user wrote, Claude's
+// answers, and the commands and files of tool calls (not tool output, which is mostly
+// file contents). A time and file budget keeps a phone from stalling; the answer says
+// when it stopped early. cwd null = every folder.
+const SEARCH_MAX_FILES = 400;
+const SEARCH_BUDGET_MS = 8000;
+const SEARCH_MAX_LINE = 2 * 1024 * 1024; // longer lines are photos (base64)
+
+function searchableText(m) {
+  if (!m || !m.message || m.isMeta || m.isSidechain) return '';
+  const c = m.message.content;
+  if (m.type === 'user') {
+    const t = typeof c === 'string' ? c : Array.isArray(c) ? c.filter((x) => x.type === 'text').map((x) => x.text).join('\n') : '';
+    return INTERNAL_USER_TEXT.test(t) ? '' : t;
+  }
+  if (m.type === 'assistant' && Array.isArray(c)) {
+    return c.map((x) => (x.type === 'text' ? x.text
+      : x.type === 'tool_use' && x.input ? [x.input.command, x.input.file_path, x.input.pattern, x.input.description, x.input.url].filter((v) => typeof v === 'string').join(' ')
+        : '')).join('\n');
+  }
+  return '';
+}
+
+function snippetAt(text, idx, len) {
+  const from = Math.max(0, idx - 40);
+  const to = Math.min(text.length, idx + len + 60);
+  return (from > 0 ? '…' : '') + text.slice(from, to).replace(/\s+/g, ' ') + (to < text.length ? '…' : '');
+}
+
+async function searchFile(file, needle, deadline) {
+  let hits = 0; let snippet = null; let role = null; let cwd = null; let cutShort = false;
+  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      if (Date.now() > deadline) { cutShort = true; break; }
+      if (!cwd && line.length < SEARCH_MAX_LINE) { const mc = /"cwd":"((?:[^"\\]|\\.)*)"/.exec(line); if (mc) { try { cwd = JSON.parse('"' + mc[1] + '"'); } catch { /* odd */ } } }
+      if (line.length > SEARCH_MAX_LINE || !line.toLowerCase().includes(needle)) continue;
+      let m; try { m = JSON.parse(line); } catch { continue; }
+      const text = searchableText(m);
+      const i = text.toLowerCase().indexOf(needle);
+      if (i < 0) continue;
+      hits++;
+      if (!snippet) { snippet = snippetAt(text, i, needle.length); role = m.type; }
+    }
+  } finally { rl.close(); }
+  return { hits, snippet, role, cwd, cutShort };
+}
+
+async function searchHistory(q, cwd, limit) {
+  const needle = String(q || '').trim().toLowerCase();
+  if (needle.length < 2) throw new HttpError(400, 'search needs at least 2 characters');
+  if (needle.length > 200) throw new HttpError(400, 'search text is too long');
+  const started = Date.now();
+  let dirs;
+  try { dirs = cwd ? [cwd.replace(/[^A-Za-z0-9]/g, '-')] : await fsp.readdir(PROJECTS_DIR); } catch { dirs = []; }
+  const files = [];
+  for (const d of dirs) {
+    let names; try { names = await fsp.readdir(path.join(PROJECTS_DIR, d)); } catch { continue; }
+    for (const n of names) {
+      if (!n.endsWith('.jsonl') || !UUID_RE.test(n.slice(0, -6))) continue;
+      const full = path.join(PROJECTS_DIR, d, n);
+      try { const st = await fsp.stat(full); if (st.isFile()) files.push({ id: n.slice(0, -6), full, mtime: st.mtimeMs }); } catch { /* gone */ }
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  const results = []; let scanned = 0; let partial = false;
+  for (const f of files) {
+    if (results.length >= limit) { partial = 'limit'; break; }
+    if (scanned >= SEARCH_MAX_FILES || Date.now() - started > SEARCH_BUDGET_MS) { partial = 'budget'; break; }
+    scanned++;
+    const name = convNames.get(f.id) || null;
+    const nameHit = name && name.toLowerCase().includes(needle);
+    let r;
+    try { r = await searchFile(f.full, needle, started + SEARCH_BUDGET_MS); } catch { continue; }
+    if (r.cutShort) partial = 'budget';
+    if (!r.hits && !nameHit) continue;
+    results.push({
+      id: f.id, mtime: f.mtime, cwd: r.cwd, name, preview: await firstUserText(f.full),
+      snippet: r.snippet || name, role: r.role || 'name', hits: r.hits,
+      live: sessions.has(f.id) && sessions.get(f.id).status !== 'exited',
+    });
+  }
+  return { q: needle, scanned, total: files.length, partial, ms: Date.now() - started, results };
 }
 
 // ---------------------------------------------------------------- transcript (earlier turns of a session)
@@ -1356,7 +1624,7 @@ async function createTerm(b) {
 // ---------------------------------------------------------------- claude version (best effort)
 
 let CLAUDE_VERSION = null;
-execFile(CONFIG.claudeBin, ['--version'], { timeout: 60000 }, (err, out) => { if (!err) CLAUDE_VERSION = out.trim(); });
+if (!SELF_CHECK) execFile(CONFIG.claudeBin, ['--version'], { timeout: 60000 }, (err, out) => { if (!err) CLAUDE_VERSION = out.trim(); });
 
 // ---------------------------------------------------------------- web UI (static, no secrets)
 
@@ -1655,6 +1923,8 @@ async function doctor() {
 
   if (CLAUDE_VERSION) add('cli', 'Claude Code', 'ok', CLAUDE_VERSION);
   else add('cli', 'Claude Code', 'fail', 'claude 명령을 실행하지 못했습니다. 설치 명령을 다시 실행하세요.');
+  if (CLAUDE_USER) add('runas', 'Claude 실행 계정', 'ok', `새 세션 기본: ${CONFIG.runAs === 'root' ? 'root' : '일반 사용자 ' + CLAUDE_USER.name + ' (uid ' + CLAUDE_USER.uid + ')'} · 권한 모드 시트에서 세션마다 고를 수 있습니다`);
+  else if (BRIDGE_IS_ROOT) add('runas', 'Claude 실행 계정', 'warn', 'root로 실행됩니다 (uid 1000 계정이 없거나 proot가 아님). 모든 권한 허용 모드는 쓸 수 없습니다.');
 
   const a = auth.value;
   if (a && a.loggedIn === true) add('auth', 'Claude 로그인', 'ok', [a.subscriptionType ? a.subscriptionType + ' 플랜' : null, a.authMethod].filter(Boolean).join(' · ') || '로그인됨');
@@ -1737,6 +2007,8 @@ async function handle(req, res) {
     return sendJson(res, 200, {
       version: VERSION, claude: CLAUDE_VERSION, roots: ROOTS, defaultCwd: CONFIG.defaultCwd, inbox: CONFIG.inbox,
       permissionMode: CONFIG.permissionMode, idleMinutes: CONFIG.idleMinutes, node: process.version,
+      // choice: the phone, where a session may run as the normal user or as root.
+      runAs: { choice: Boolean(CLAUDE_USER), user: CLAUDE_USER ? CLAUDE_USER.name : null, default: CLAUDE_USER ? CONFIG.runAs : (BRIDGE_IS_ROOT ? 'root' : 'user') },
     });
   }
 
@@ -1772,11 +2044,14 @@ async function handle(req, res) {
       if (b.resume != null && !/^[0-9a-f-]{36}$/.test(b.resume)) throw new HttpError(400, 'resume must be a session id');
       if (b.model != null && !MODEL_RE.test(b.model)) throw new HttpError(400, 'bad model');
       if (b.effort != null && !EFFORTS.has(b.effort)) throw new HttpError(400, 'bad effort');
+      if (b.runAs != null && b.runAs !== 'user' && b.runAs !== 'root') throw new HttpError(400, 'runAs must be user or root');
+      if (b.resume && restorePending.has(b.resume)) throw new HttpError(503, 'this session is being restored after a restart', { restoring: true });
       const existing = b.resume && sessions.get(b.resume);
       if (existing && existing.status !== 'exited') return sendJson(res, 200, existing.summary());
       const live = [...sessions.values()].filter((x) => x.status !== 'exited').length;
       if (live >= CONFIG.maxLiveSessions) throw new HttpError(429, `too many live sessions (max ${CONFIG.maxLiveSessions}); close one first`);
-      const s = new Session({ cwd, resume: b.resume, model: b.model, effort: b.effort, permissionMode: b.permissionMode, previous: existing || null });
+      const s = new Session({ cwd, resume: b.resume, model: b.model, effort: b.effort, permissionMode: b.permissionMode, previous: existing || null, runAs: b.runAs || (existing && existing.runAs) });
+      if (s.rootBypass) throw new HttpError(400, 'skipping all permission checks needs the normal user, not root');
       // Snapshot the earlier turns before the CLI starts appending new ones, so
       // history and live events never overlap.
       if (b.resume) {
@@ -1784,8 +2059,11 @@ async function handle(req, res) {
         const first = s.history.items.find((it) => it.t === 'user');
         if (first) s.title = first.text.slice(0, 120);
       }
+      const raced = sessions.get(s.id); // the same session opened meanwhile (two taps)
+      if (raced && raced.status !== 'exited') return sendJson(res, 200, raced.summary());
       sessions.set(s.id, s);
       s.start();
+      saveLive();
       log('session', s.id, s.resumed ? 'resumed' : 'started', 'in', cwd);
       return sendJson(res, 201, s.summary());
     }
@@ -1853,6 +2131,7 @@ async function handle(req, res) {
 
   // --- models and plan usage
   if (method === 'GET' && url.pathname === '/api/models') return sendJson(res, 200, { models: MODELS });
+  if (method === 'GET' && url.pathname === '/api/commands') return sendJson(res, 200, { commands: COMMANDS });
   if (method === 'GET' && url.pathname === '/api/usage') return sendJson(res, 200, await readUsage(url.searchParams.get('session')));
   if (method === 'GET' && url.pathname === '/api/mcp') return sendJson(res, 200, await readMcp(url.searchParams.get('session')));
 
@@ -1874,6 +2153,12 @@ async function handle(req, res) {
   }
 
   // --- history
+  if (method === 'GET' && url.pathname === '/api/history/search') {
+    const cwdParam = url.searchParams.get('cwd');
+    const cwd = cwdParam ? await safePath(cwdParam) : null;
+    return sendJson(res, 200, await searchHistory(url.searchParams.get('q'), cwd, Math.min(Number(url.searchParams.get('limit')) || 30, 100)));
+  }
+
   if (method === 'GET' && url.pathname === '/api/history') {
     const cwd = await safePath(url.searchParams.get('cwd') || CONFIG.defaultCwd);
     return sendJson(res, 200, { cwd, sessions: await listHistory(cwd, Math.min(Number(url.searchParams.get('limit')) || 50, 200)) });
@@ -1948,15 +2233,23 @@ const server = http.createServer((req, res) => {
 });
 
 // ---------------------------------------------------------------- self update
-// The install repo carries version.json: the bridge version, every bridge file with
-// its sha256, and the APK. "Update" downloads the listed files, checks each hash
-// (and that the JavaScript parses), then puts them in place. The new code runs after
-// a restart, which the app (or `pocket-bridge update`) does through Termux.
+// The install repo carries a manifest: the bridge version, every bridge file with its
+// sha256, and the APK. "Update" downloads the listed files, checks each hash, checks
+// that the new server starts up to the point of listening (all its files load), then
+// puts them in place. The new code runs after a restart, which the app (or
+// `pocket-bridge update`) does through Termux.
+//
+// Two manifests: bridge.json (format 2: any file list, in its own folder) is read first.
+// version.json with the bridge/ folder is the old one; bridges up to 0.16 read only that
+// and accept only single files, so it stays at the last single-file release, from which
+// a phone takes the next step through bridge.json.
 
 const UPDATE_DEFAULT_BASE = 'https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main';
 const TERMUX_BIN = '/data/data/com.termux/files/usr/bin'; // bound into proot at the same path
-// Allowed manifest entries, so a manifest can never name a path outside the bridge.
-const UPDATE_FILE_RE = /^(server\.js|ctl\.js|pocket-bridge\.sh|ui\/[a-z0-9][a-z0-9._-]*)$/;
+// Allowed manifest entries, so a manifest can never name a path outside the bridge:
+// a few top-level files, and lib/ and ui/ up to three folders deep (no name starts with a dot).
+const UPDATE_FILE_RE = /^(server\.js|ctl\.js|pocket-bridge\.sh|(lib|ui)(\/[a-z0-9][a-z0-9._-]*){1,3})$/;
+const UPDATE_DIR_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 let updating = false;
 
 // The file hashes come from the same server as the files, so the connection itself
@@ -1993,15 +2286,35 @@ async function fetchUpdate(rel, asText) {
   return asText ? r.text() : Buffer.from(await r.arrayBuffer());
 }
 
+// -> manifest with .name (which file it came from) and .dir (the folder its files are in)
 async function fetchManifest() {
+  let name = 'bridge.json';
+  let text = await fetchUpdate(name, true).catch((e) => {
+    if (/: HTTP 404$/.test(e.message)) return null; // an install repo from before bridge.json
+    throw e;
+  });
+  if (text === null) { name = 'version.json'; text = await fetchUpdate(name, true); }
   let m;
-  try { m = JSON.parse(await fetchUpdate('version.json', true)); } catch (e) {
-    throw e instanceof HttpError ? e : new HttpError(502, 'version.json: ' + e.message);
-  }
+  try { m = JSON.parse(text); } catch (e) { throw new HttpError(502, `${name}: ${e.message}`); }
   if (!m || typeof m.bridge !== 'string' || !/^\d+(\.\d+){1,3}$/.test(m.bridge) || !m.files || typeof m.files !== 'object') {
-    throw new HttpError(502, 'version.json: unexpected content');
+    throw new HttpError(502, `${name}: unexpected content`);
   }
-  return m;
+  const dir = name === 'version.json' ? 'bridge' : m.dir;
+  if (typeof dir !== 'string' || !UPDATE_DIR_RE.test(dir)) throw new HttpError(502, `${name}: bad folder`);
+  return { ...m, name, dir };
+}
+
+// The staged server loads all its files and stops before listening (a lib/ file missing
+// from the manifest, or one that throws when loaded, shows here instead of after the restart).
+function selfCheck(stage) {
+  const env = { ...process.env, POCKET_STATE_DIR: path.join(stage, '.self-check'), POCKET_RESTORE: '0' };
+  return new Promise((resolve, reject) => execFile(process.execPath, [path.join(stage, 'server.js'), '--self-check'],
+    { timeout: 60000, env, cwd: stage }, (err, out, se) => {
+      if (!err && /^self-check ok /m.test(out)) return resolve();
+      const lines = String(se || '').split('\n');
+      const why = lines.find((l) => /^\w*Error\b/.test(l)) || lines.find((l) => /Error|Cannot/.test(l)) || String(se || out || '').trim().split('\n').pop() || (err && err.message);
+      reject(new HttpError(502, 'the new bridge does not start: ' + String(why).slice(0, 300)));
+    }));
 }
 
 async function updateCheck() {
@@ -2029,24 +2342,26 @@ async function updateBridge(force) {
     if (!force && !versionNewer(m.bridge, VERSION)) return { ok: true, updated: false, version: VERSION };
     if (versionNewer(VERSION, m.bridge)) throw new HttpError(409, `the update source has an older bridge (${m.bridge}); not going back from ${VERSION}`);
     const names = Object.keys(m.files);
-    if (!names.includes('server.js')) throw new HttpError(502, 'version.json lists no server.js');
+    if (!names.includes('server.js')) throw new HttpError(502, `${m.name} lists no server.js`);
+    if (names.length > 300) throw new HttpError(502, `${m.name}: too many files`);
     for (const n of names) {
-      if (!UPDATE_FILE_RE.test(n) || !/^[0-9a-f]{64}$/.test(String(m.files[n]))) throw new HttpError(502, 'version.json: bad entry ' + n);
+      if (!UPDATE_FILE_RE.test(n) || !/^[0-9a-f]{64}$/.test(String(m.files[n]))) throw new HttpError(502, `${m.name}: bad entry ${n}`);
     }
     // 1. download everything into a staging folder, checking each hash
     await fsp.rm(stage, { recursive: true, force: true });
     for (const n of names) {
-      const buf = await fetchUpdate('bridge/' + n);
+      const buf = await fetchUpdate(`${m.dir}/${n}`);
       const got = crypto.createHash('sha256').update(buf).digest('hex');
       if (got !== m.files[n]) throw new HttpError(502, `${n}: checksum mismatch (download damaged or the repo changed meanwhile; try again)`);
       await fsp.mkdir(path.dirname(path.join(stage, n)), { recursive: true });
       await fsp.writeFile(path.join(stage, n), buf);
     }
-    // 2. the new JavaScript must at least parse
-    for (const n of names.filter((x) => /^[^/]+\.js$/.test(x))) {
+    // 2. the new JavaScript must parse, and the new server must load
+    for (const n of names.filter((x) => /\.js$/.test(x) && !x.startsWith('ui/'))) {
       await new Promise((resolve, reject) => execFile(process.execPath, ['--check', path.join(stage, n)], { timeout: 60000 },
         (err, _o, se) => (err ? reject(new HttpError(502, `${n} does not parse: ${String(se).split('\n').find((l) => l.trim()) || err.message}`)) : resolve())));
     }
+    await selfCheck(stage);
     // 3. copy each file next to its target (nothing changes yet if this fails, e.g. disk full)
     const items = [];
     try {
@@ -2079,8 +2394,8 @@ async function updateBridge(force) {
     log('update: installed bridge', m.bridge, 'files:', done.join(' '));
     return { ok: true, updated: true, version: m.bridge, files: done, restartNeeded: true };
   } finally {
+    await fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
     updating = false;
-    fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -2537,7 +2852,10 @@ async function handleLsp(method, name, b) {
 }
 
 function shutdown() {
+  if (shuttingDown) return;
   log('shutting down');
+  saveLiveNow(); // before the closes below, which must not empty it
+  shuttingDown = true;
   for (const s of sessions.values()) s.close();
   for (const t of [...terms.values()]) t.close();
   // Before the exit below: a JDT LS left running would hold its workspace lock (and 1GB).
@@ -2546,6 +2864,9 @@ function shutdown() {
   server.close();
   setTimeout(() => process.exit(0), 3500).unref();
 }
+// The updater runs the downloaded server this way: everything loaded, nothing started.
+if (SELF_CHECK) { console.log(`self-check ok ${VERSION}`); process.exit(0); }
+
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 
@@ -2555,5 +2876,6 @@ initRoots().then(() => {
   server.listen(CONFIG.port, CONFIG.host, () => {
     log(`pocket-bridge ${VERSION} listening on http://${CONFIG.host}:${CONFIG.port}`);
     log('roots:', ROOTS.join(', '), '| token file:', TOKEN_FILE);
+    if (CONFIG.restore) restoreSessions().catch((e) => log('restore:', e.message));
   });
 });

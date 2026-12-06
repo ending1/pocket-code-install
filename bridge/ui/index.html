@@ -19,6 +19,10 @@
       <button id="btn-drawer-close" class="icon-btn narrow-only" title="닫기">✕</button>
     </div>
     <button id="btn-new" class="new-btn"><span class="plus">＋</span> 새 세션</button>
+    <div class="hist-search">
+      <input id="hist-q" type="search" placeholder="지난 대화 검색" aria-label="지난 대화 검색" autocomplete="off" enterkeyhint="search">
+      <button id="hist-q-clear" class="hidden" title="검색 지우기" aria-label="검색 지우기">✕</button>
+    </div>
     <div class="drawer-scroll">
       <div class="nav-title">실행 중</div>
       <div id="live-list"></div>
@@ -84,6 +88,7 @@
       <button id="btn-kill" class="btn small danger">모두 종료</button>
     </div>
     <div id="composer">
+      <div id="slash-pop" class="hidden" role="listbox" aria-label="명령"></div>
       <div class="composer-box">
         <div id="attach-tray" class="hidden"></div>
         <textarea id="input" rows="1" placeholder="Claude에게 요청…" autocomplete="off"></textarea>

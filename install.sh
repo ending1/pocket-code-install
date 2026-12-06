@@ -301,10 +301,15 @@ fi
 
 # ---- 5. bridge
 step 4/6 "Pocket 브리지 설치"
-rm -rf "$WORK/pb"; mkdir -p "$WORK/pb/ui" "$WORK/pb/claude-env"
-for f in server.js ctl.js pocket-bridge.sh ui/index.html ui/app.css ui/app.js ui/cm.js ui/term.js ui/xterm.css claude-env/CLAUDE.md; do
-  curl -fsSL --retry 3 -o "$WORK/pb/$f" "$BASE/bridge/$f" >>"$LOG" 2>&1 || fail "브리지 파일 내려받기 ($f)"
+rm -rf "$WORK/pb"; mkdir -p "$WORK/pb"
+# SHA256SUMS lists every bridge file with its hash; download each one and check them all.
+curl -fsSL --retry 3 -o "$WORK/pb/SHA256SUMS" "$BASE/pocket-bridge/SHA256SUMS" >>"$LOG" 2>&1 || fail "브리지 파일 목록 내려받기"
+for f in $(awk '{ sub(/^[*]/, "", $2); print $2 }' "$WORK/pb/SHA256SUMS"); do
+  case "$f" in /*|*..*) fail "브리지 파일 목록이 이상합니다 ($f)" ;; esac
+  mkdir -p "$(dirname "$WORK/pb/$f")"
+  curl -fsSL --retry 3 -o "$WORK/pb/$f" "$BASE/pocket-bridge/$f" >>"$LOG" 2>&1 || fail "브리지 파일 내려받기 ($f)"
 done
+(cd "$WORK/pb" && sha256sum -c --quiet SHA256SUMS) >>"$LOG" 2>&1 || fail "브리지 파일 확인 (내려받은 파일이 손상됨, 다시 실행해 주세요)"
 ok "브리지 파일 내려받음"
 proot-distro login ubuntu --bind "$WORK/pb:/mnt/pb" -- env PB_BASE="$BASE" bash -c '
 set -e
@@ -314,7 +319,8 @@ mkdir -p -m 700 /root/.pocket-bridge
 if [ "$PB_BASE" = "https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main" ]; then rm -f /root/.pocket-bridge/update-base
 else echo "$PB_BASE" > /root/.pocket-bridge/update-base; fi
 cp /mnt/pb/server.js /mnt/pb/ctl.js /root/pocket-bridge/
-cp /mnt/pb/ui/* /root/pocket-bridge/ui/
+cp -r /mnt/pb/ui /root/pocket-bridge/
+if [ -d /mnt/pb/lib ]; then cp -r /mnt/pb/lib /root/pocket-bridge/; fi
 [ -f /root/.claude/CLAUDE.md ] || cp /mnt/pb/claude-env/CLAUDE.md /root/.claude/CLAUDE.md
 # Replace the generated tools section (written by the Java step) at the end of CLAUDE.md.
 if [ -f /root/.claude/pocket-tools.md ]; then
