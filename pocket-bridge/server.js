@@ -37,7 +37,7 @@ const Terminals = require('./lib/terminals');
 const Debug = require('./lib/debug');
 const Update = require('./lib/update');
 
-const VERSION = '0.19.0';
+const VERSION = '0.20.0';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
 
@@ -615,6 +615,7 @@ function attention() {
         interactive: INTERACTIVE_TOOLS.has(p.toolName), ts: p.ts,
       })),
     })),
+    debug: Debug.attention(), // a debugger that stops while the app is away
   };
 }
 

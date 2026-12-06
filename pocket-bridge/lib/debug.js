@@ -5,6 +5,7 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
+const net = require('net');
 const crypto = require('crypto');
 const https = require('https');
 const { spawn, execFile } = require('child_process');
@@ -19,27 +20,49 @@ const {
 // and gives the app plain routes (/api/debug/*) and an event stream; the page never
 // speaks DAP itself, the same as the language servers in lsp.js.
 //
-// Python only for now: debugpy (`python3 -m debugpy.adapter`, stdio). It launches the
-// program itself; no ptrace is needed, so it works under proot. Attaching to a running
-// process by PID would need gdb/ptrace and is not offered.
+// Python: debugpy (`python3 -m debugpy.adapter`, stdio). It launches the program itself;
+// no ptrace is needed, so it works under proot.
+//
+// JavaScript / TypeScript: VS Code's js-debug, its standalone DAP server
+// (dapDebugServer.js) on a Unix socket in a 0700 folder (not a TCP port: other Android
+// apps can reach localhost). It launches node with an inspector and, once the program
+// is up, asks us (`startDebugging`) to open a second connection for that target; from
+// then on stepping, stacks and variables go to that child connection, while the first
+// one carries the program's output and its end. TypeScript works through source maps
+// (tsc --sourceMap, or node's own type stripping).
+//
+// Attaching to a running process by PID would need gdb/ptrace and is not offered.
 //
 // The adapter and the program run as the normal user, like Claude (core.asUser). Under
 // proot that changes what root-only programs do, not which files can be read.
 //
-// debugpy is not on PyPI's apt side and pip trips over PEP 668, so the bridge fetches
-// the pure-Python wheel itself (pinned, sha256 checked) into ~/.pocket-debug/py.
+// Neither adapter comes from apt (pip trips over PEP 668, js-debug is not packaged), so
+// the bridge fetches them itself, pinned and sha256 checked, into ~/.pocket-debug.
 
 const DEBUG_DIR = process.env.POCKET_DEBUG_DIR || path.join(os.homedir(), '.pocket-debug');
 const PY_DIR = path.join(DEBUG_DIR, 'py');
+const JS_DIR = path.join(DEBUG_DIR, 'js');
+const JS_SERVER = path.join(JS_DIR, 'js-debug', 'src', 'dapDebugServer.js');
+const RUN_DIR = path.join(DEBUG_DIR, 'run'); // the js-debug sockets
 const DEBUGPY = {
   version: '1.8.22',
   url: 'https://files.pythonhosted.org/packages/56/3d/c7dc9f35bc9e22cdb53679f844bee40fd5cff871862f60595869a433400d/debugpy-1.8.22-py2.py3-none-any.whl',
   sha256: 'a9e9d3550e15ca479c59333e90845029190531f0cacfedab3b815a57bd913947',
   bytes: 5374857,
 };
+const JSDEBUG = {
+  version: '1.140.1',
+  url: 'https://github.com/microsoft/vscode-js-debug/releases/download/v1.140.1/js-debug-dap-v1.140.1.tar.gz',
+  sha256: 'c72fab31bcbfdce6ad1f42adfd28eff8d4681dd3b03b5e2e6f9e72e6f9927faf',
+  bytes: 1249566,
+};
+// js-debug 1.140 cannot attach to node 26 (the program waits for a debugger that never
+// comes); tried up to 22. Newer ones get a warning, not a refusal.
+const NODE_TRIED_MAX = 25;
 
 const REQUEST_MS = 20000; // one DAP request
 const START_MS = 60000; // adapter start and launch (slow under proot)
+const ATTACH_MS = 25000; // js-debug launched node; the program should check in by then
 const IDLE_STOPPED_MS = 30 * 60 * 1000; // stopped this long with nobody touching it: end
 const KEEP_ENDED_MS = 15 * 60 * 1000; // an ended session stays readable this long
 const OUTPUT_KEEP_BYTES = 256 * 1024;
@@ -50,10 +73,13 @@ const VALUE_MAX = 2000;
 const MAX_BP_FILES = 100;
 const MAX_BP_LINES = 200;
 const MAX_ARGS = 50;
+const EXPR_MAX = 2000;
+const SNAPSHOT_MAX = 8 * 1024; // the debug state attached to a chat message
+const LANGS = { python: 'Python', node: 'JavaScript/TypeScript' };
 
 const cut = (s, n) => (typeof s !== 'string' ? '' : s.length > n ? s.slice(0, n) + '…' : s);
 
-// ---- is debugpy there?
+// ---- are the adapters there?
 
 let pyCache = null; // { at, result }
 function checkPython() {
@@ -74,9 +100,37 @@ function checkPython() {
   });
 }
 
-function download(url, file, maxBytes) {
+// node on PATH runs the program (the bridge's own node runs js-debug).
+let nodeCache = null;
+function checkNode() {
+  if (nodeCache && Date.now() - nodeCache.at < 60000) return Promise.resolve(nodeCache.result);
+  return new Promise((resolve) => {
+    execFile('node', ['-v'], { timeout: 20000 }, (err, out) => {
+      const node = err ? null : String(out).trim();
+      let jsDebug = null;
+      try { jsDebug = fs.readFileSync(path.join(JS_DIR, '.version'), 'utf8').trim(); } catch { /* not installed */ }
+      if (jsDebug && !fs.existsSync(JS_SERVER)) jsDebug = null;
+      const major = node ? Number((/^v(\d+)/.exec(node) || [])[1]) : 0;
+      const result = { installed: Boolean(node && jsDebug), node, jsDebug };
+      if (!node) result.reason = 'node 없음';
+      else if (!jsDebug) result.reason = 'js-debug 없음';
+      if (major > NODE_TRIED_MAX) result.warn = `node ${node}에서는 디버거가 붙지 않을 수 있습니다 (22까지 확인)`;
+      nodeCache = { at: Date.now(), result };
+      resolve(result);
+    });
+  });
+}
+
+function download(url, file, maxBytes, redirects = 3) {
   return new Promise((resolve, reject) => {
     const req = https.get(url, { timeout: 30000 }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && redirects > 0) {
+        res.resume();
+        const next = new URL(res.headers.location, url);
+        if (next.protocol !== 'https:') { reject(new Error('redirect away from https')); return; }
+        download(next.href, file, maxBytes, redirects - 1).then(resolve, reject);
+        return;
+      }
       if (res.statusCode !== 200) { res.resume(); reject(new Error(`HTTP ${res.statusCode}`)); return; }
       const out = fs.createWriteStream(file, { mode: 0o644 });
       let n = 0;
@@ -91,35 +145,76 @@ function download(url, file, maxBytes) {
   });
 }
 
-let installing = null;
-function installPython() {
-  if (installing) return installing;
+// Fetch a pinned file, check it, unpack it with `unpack(tmp, stage)`, swap it in as `dir`.
+async function fetchUnpack(what, pin, dir, unpack) {
+  await fsp.mkdir(DEBUG_DIR, { recursive: true });
+  const tmp = path.join(DEBUG_DIR, `${what}-${process.pid}.download`);
+  const stage = dir + '.new';
+  try {
+    await download(pin.url, tmp, pin.bytes + 1024);
+    const sum = crypto.createHash('sha256').update(await fsp.readFile(tmp)).digest('hex');
+    if (sum !== pin.sha256) throw new Error('checksum mismatch');
+    await fsp.rm(stage, { recursive: true, force: true });
+    await fsp.mkdir(stage, { recursive: true });
+    await unpack(tmp, stage);
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.rename(stage, dir);
+    log('debug: installed', what, pin.version);
+  } finally {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    await fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+const run = (cmd, args, opts) => new Promise((resolve, reject) => execFile(cmd, args, { cwd: DEBUG_DIR, timeout: 120000, ...opts },
+  (err, _o, e) => (err ? reject(new Error(cut(String(e || err.message), 300))) : resolve())));
+
+let installing = null; let installingLang = null;
+function install(lang) {
+  if (installing) return installingLang === lang ? installing : Promise.reject(new HttpError(409, '다른 디버거를 설치하는 중입니다. 끝난 뒤 다시 누르세요.'));
+  installingLang = lang;
   if (current && current.state !== 'ended') return Promise.reject(new HttpError(409, '디버깅 중에는 설치할 수 없습니다'));
   installing = (async () => {
-    const st = await checkPython();
-    if (st.python == null || st.python === false) throw new HttpError(409, 'python3가 없습니다. 개발 도구 관리에서 Python을 먼저 설치하세요.');
-    await fsp.mkdir(DEBUG_DIR, { recursive: true });
-    const tmp = path.join(DEBUG_DIR, `debugpy-${process.pid}.whl`);
-    const stage = PY_DIR + '.new';
-    try {
-      await download(DEBUGPY.url, tmp, DEBUGPY.bytes + 1024);
-      const sum = crypto.createHash('sha256').update(await fsp.readFile(tmp)).digest('hex');
-      if (sum !== DEBUGPY.sha256) throw new Error('checksum mismatch');
-      await fsp.rm(stage, { recursive: true, force: true });
-      await new Promise((resolve, reject) => execFile('python3', ['-I', '-m', 'zipfile', '-e', tmp, stage], { cwd: DEBUG_DIR, timeout: 120000 },
-        (err, _o, e) => (err ? reject(new Error(cut(String(e || err.message), 300))) : resolve())));
-      await fsp.rm(PY_DIR, { recursive: true, force: true });
-      await fsp.rename(stage, PY_DIR);
-      log('debug: installed debugpy', DEBUGPY.version);
-    } finally {
-      await fsp.rm(tmp, { force: true }).catch(() => {});
-      await fsp.rm(stage, { recursive: true, force: true }).catch(() => {});
-      pyCache = null;
+    if (lang === 'python') {
+      const st = await checkPython();
+      if (st.python == null || st.python === false) throw new HttpError(409, 'python3가 없습니다. 개발 도구 관리에서 Python을 먼저 설치하세요.');
+      try {
+        await fetchUnpack('debugpy', DEBUGPY, PY_DIR, (tmp, stage) => run('python3', ['-I', '-m', 'zipfile', '-e', tmp, stage]));
+      } finally { pyCache = null; }
+      return { python: await checkPython() };
     }
-    return checkPython();
+    try {
+      await fetchUnpack('js-debug', JSDEBUG, JS_DIR, async (tmp, stage) => {
+        await run('tar', ['-xzf', tmp, '-C', stage, '--no-same-owner']);
+        await fsp.writeFile(path.join(stage, '.version'), JSDEBUG.version + '\n');
+      });
+    } finally { nodeCache = null; }
+    return { node: await checkNode() };
   })();
   installing.finally(() => { installing = null; }).catch(() => {});
   return installing;
+}
+
+// node for js-debug's launches: runs the real node and writes its exit code down.
+const NODE_WRAPPER = [
+  '#!/bin/sh',
+  '# Pocket Code debugger: node with its exit code written down (js-debug does not pass it on).',
+  'node "$@"',
+  'c=$?',
+  'if [ -n "$POCKET_DEBUG_EXIT" ]; then echo "$c" > "$POCKET_DEBUG_EXIT"; fi',
+  'exit $c',
+  '',
+].join('\n');
+async function nodeWrapper() {
+  // In the bridge's own folder, not RUN_DIR (which the program's user owns): root writes it.
+  const f = path.join(DEBUG_DIR, 'node-run');
+  let have = null;
+  try { have = await fsp.readFile(f, 'utf8'); } catch { /* not yet */ }
+  if (have !== NODE_WRAPPER) {
+    await fsp.writeFile(f + '.tmp', NODE_WRAPPER, { mode: 0o755 });
+    await fsp.rename(f + '.tmp', f);
+  }
+  return f;
 }
 
 // Child processes of a pid, all levels (from /proc; proot shows its own processes there).
@@ -141,6 +236,85 @@ function descendants(root) {
   return out;
 }
 
+// ---- one DAP connection (the adapter's stdio, or a socket to js-debug)
+
+class Dap {
+  constructor(name, write, onMessage) {
+    this.name = name; this.write = write; this.onMessage = onMessage;
+    this.buf = Buffer.alloc(0); this.nextSeq = 1; this.pending = new Map(); this.open = true;
+  }
+
+  feed(d) {
+    this.buf = Buffer.concat([this.buf, d]);
+    for (;;) {
+      const sep = this.buf.indexOf('\r\n\r\n');
+      if (sep < 0) return;
+      const m = /Content-Length:\s*(\d+)/i.exec(this.buf.slice(0, sep).toString('ascii'));
+      if (!m) { this.buf = this.buf.slice(sep + 4); continue; }
+      const len = Number(m[1]);
+      if (this.buf.length < sep + 4 + len) return;
+      const body = this.buf.slice(sep + 4, sep + 4 + len).toString('utf8');
+      this.buf = this.buf.slice(sep + 4 + len);
+      let msg;
+      try { msg = JSON.parse(body); } catch { continue; }
+      try {
+        if (msg.type === 'response') this.onResponse(msg);
+        else this.onMessage(msg, this);
+      } catch (e) { log('debug: message error', e.message); }
+    }
+  }
+
+  send(msg) {
+    if (!this.open) return false;
+    const body = Buffer.from(JSON.stringify(msg), 'utf8');
+    try { return this.write(Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, 'ascii'), body])) !== false; } catch { return false; }
+  }
+
+  request(command, args, ms = REQUEST_MS) {
+    const seq = this.nextSeq++;
+    return new Promise((resolve, reject) => {
+      if (!this.send({ seq, type: 'request', command, arguments: args || {} })) { reject(new HttpError(409, '디버거가 끝났습니다')); return; }
+      const timer = setTimeout(() => { this.pending.delete(seq); reject(new HttpError(504, `debugger did not answer ${command}`)); }, ms);
+      this.pending.set(seq, { resolve, reject, timer, command });
+    });
+  }
+
+  respond(req, success, message) {
+    this.send({ seq: this.nextSeq++, type: 'response', request_seq: req.seq, command: req.command, success, ...(message ? { message } : {}) });
+  }
+
+  onResponse(msg) {
+    const p = this.pending.get(msg.request_seq);
+    if (!p) return;
+    this.pending.delete(msg.request_seq); clearTimeout(p.timer);
+    if (msg.success) p.resolve(msg.body || {});
+    else p.reject(new HttpError(400, cut((msg.body && msg.body.error && msg.body.error.format) || msg.message || `${p.command} failed`, 500)));
+  }
+
+  close() {
+    this.open = false;
+    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new HttpError(409, '디버거가 끝났습니다')); }
+    this.pending.clear();
+  }
+}
+
+const INIT_ARGS = {
+  clientID: 'pocket-code', clientName: 'Pocket Code', locale: 'ko',
+  pathFormat: 'path', linesStartAt1: true, columnsStartAt1: true,
+  supportsVariableType: true, supportsRunInTerminalRequest: false,
+};
+
+// Names whose values never leave the phone in a chat message.
+// Over-masking is fine (a `keyboard` shows ***); a leak is not.
+const SECRET_WORDS = 'password|passwd|pwd|pass|secret|token|key|credential|auth\\w*|cookie|session|dsn';
+const SECRET_NAME = new RegExp(SECRET_WORDS, 'i');
+// name: value / name = value / 'name' => value (Map previews); a quoted value is masked whole.
+const SECRET_IN_VALUE = new RegExp(`((?:${SECRET_WORDS})\\w*['"]?\\s*(?:=>|[:=])\\s*)(?:'[^']*'|"[^"]*"|\`[^\`]*\`|[^'",;}\\]\\s]+)`, 'gi');
+const mask = (name, value) => (SECRET_NAME.test(name) ? '***' : String(value)
+  .replace(SECRET_IN_VALUE, '$1***')
+  .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/g, '$1 ***') // Authorization headers
+  .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:\/@'"]+:)[^\s@\/'"]+@/gi, '$1***@')); // user:pass@ in URLs
+
 // ---- one debug session
 
 let seqNo = 0;
@@ -153,11 +327,12 @@ class DebugSession {
     this.state = 'starting'; // starting | running | stopped | ended
     this.events = []; this.outputBytes = 0;
     this.clients = new Set();
-    this.nextSeq = 1; this.pending = new Map();
-    this.buf = Buffer.alloc(0);
+    this.root = null; // the first DAP connection
+    this.ctl = null; // where commands go: the root (python) or js-debug's child connection
     this.breakpoints = new Map(); // real path -> [{ line, condition }]
     this.verified = new Map(); // real path -> [{ line, verified, message }]
     this.stop = null; // { threadId, reason, text, frames }
+    this.stops = 0; // how many times it has stopped (the app's background notifications)
     this.threadId = null;
     this.exitCode = null; this.error = '';
     this.err = '';
@@ -171,6 +346,7 @@ class DebugSession {
       id: this.id, lang: this.cfg.lang, program: this.cfg.program, args: this.cfg.args, cwd: this.cfg.cwd,
       state: this.state, exitCode: this.exitCode, byUser: Boolean(this.byUser), error: this.error || null, startedAt: this.startedAt, endedAt: this.endedAt || null,
       stop: this.stop ? { reason: this.stop.reason, text: this.stop.text, threadId: this.stop.threadId, path: top ? top.path : null, line: top ? top.line : null } : null,
+      stops: this.stops,
       breakpoints: [...this.verified.entries()].map(([p, items]) => ({ path: p, items })),
       lastSeq: this.events.length ? this.events[this.events.length - 1].seq : 0,
     };
@@ -206,70 +382,115 @@ class DebugSession {
     if (this.state === 'stopped') this.idleTimer = setTimeout(() => { log('debug: idle, ending', this.id); this.terminate('idle'); }, IDLE_STOPPED_MS);
   }
 
-  // ---- DAP transport
+  output(category, text) {
+    if (typeof text !== 'string' || !text) return;
+    this.emit('output', { category: category === 'stderr' ? 'stderr' : category === 'stdout' ? 'stdout' : 'console', text: cut(text, 16000) });
+  }
 
-  start() {
-    const env = { ...process.env, PYTHONPATH: [PY_DIR, process.env.PYTHONPATH].filter(Boolean).join(':'), PYTHONUNBUFFERED: '1' };
-    for (const k of ['POCKET_PORT', 'POCKET_STATE_DIR', 'NODE_OPTIONS']) delete env[k];
-    // detached: its own process group, so stopping also ends the program it launched.
-    this.proc = spawn('python3', ['-m', 'debugpy.adapter'], asUser({ cwd: this.cfg.cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] }));
+  // ---- starting the adapter
+
+  cleanEnv(extra) {
+    const env = { ...process.env, ...extra };
+    for (const k of ['POCKET_PORT', 'POCKET_STATE_DIR', 'NODE_OPTIONS', 'POCKET_DEBUG_DIR']) delete env[k];
+    return env;
+  }
+
+  watchProc() {
     log('debug: start', this.cfg.lang, this.cfg.program);
     this.proc.on('error', (e) => this.ended(null, e.message));
     this.proc.on('exit', (code) => this.ended(code, null));
-    this.proc.stdin.on('error', () => {});
     this.proc.stderr.on('data', (d) => { this.err = (this.err + d.toString('utf8')).slice(-2000); });
-    this.proc.stdout.on('data', (d) => this.onData(d));
   }
 
-  onData(d) {
-    this.buf = Buffer.concat([this.buf, d]);
-    for (;;) {
-      const sep = this.buf.indexOf('\r\n\r\n');
-      if (sep < 0) return;
-      const m = /Content-Length:\s*(\d+)/i.exec(this.buf.slice(0, sep).toString('ascii'));
-      if (!m) { this.buf = this.buf.slice(sep + 4); continue; }
-      const len = Number(m[1]);
-      if (this.buf.length < sep + 4 + len) return;
-      const body = this.buf.slice(sep + 4, sep + 4 + len).toString('utf8');
-      this.buf = this.buf.slice(sep + 4 + len);
-      let msg;
-      try { msg = JSON.parse(body); } catch { continue; }
-      try { this.onMessage(msg); } catch (e) { log('debug: message error', e.message); }
-    }
+  startPython() {
+    const env = this.cleanEnv({ PYTHONPATH: [PY_DIR, process.env.PYTHONPATH].filter(Boolean).join(':'), PYTHONUNBUFFERED: '1' });
+    // detached: its own process group, so stopping also ends the program it launched.
+    this.proc = spawn('python3', ['-m', 'debugpy.adapter'], asUser({ cwd: this.cfg.cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] }));
+    this.watchProc();
+    this.proc.stdin.on('error', () => {});
+    const stdin = this.proc.stdin;
+    this.root = this.ctl = new Dap('debugpy', (b) => { if (!stdin.writable) return false; stdin.write(b); return true; }, (m, c) => this.onMessage(m, c));
+    this.proc.stdout.on('data', (d) => this.root.feed(d));
   }
 
-  send(msg) {
-    if (!this.proc || this.proc.exitCode != null || !this.proc.stdin.writable) return false;
-    const body = Buffer.from(JSON.stringify(msg), 'utf8');
-    this.proc.stdin.write(`Content-Length: ${body.length}\r\n\r\n`);
-    this.proc.stdin.write(body);
-    return true;
+  async startNode() {
+    await fsp.mkdir(RUN_DIR, { recursive: true, mode: 0o700 });
+    await fsp.chmod(RUN_DIR, 0o700);
+    const u = asUser({});
+    if (u.uid != null) await fsp.chown(RUN_DIR, u.uid, u.gid).catch(() => {});
+    this.sock = path.join(RUN_DIR, `dap-${this.id.slice(0, 8)}.sock`);
+    // One session at a time: whatever is left there is from an earlier one (or a crash).
+    for (const f of await fsp.readdir(RUN_DIR).catch(() => [])) if (/^(dap-.*\.sock|exit-.*)$/.test(f)) await fsp.rm(path.join(RUN_DIR, f), { force: true }).catch(() => {});
+    this.proc = spawn(process.execPath, [JS_SERVER, this.sock], asUser({ cwd: this.cfg.cwd, env: this.cleanEnv({}), detached: true, stdio: ['ignore', 'pipe', 'pipe'] }));
+    this.watchProc();
+    await new Promise((resolve, reject) => {
+      let said = '';
+      const timer = setTimeout(() => reject(new Error('js-debug did not start')), START_MS);
+      const done = (e) => { clearTimeout(timer); this.proc.stdout.removeAllListeners('data'); this.proc.removeListener('exit', onExit); e ? reject(e) : resolve(); };
+      const onExit = () => done(new Error(cut(this.err.trim() || 'js-debug exited', 300)));
+      this.proc.on('exit', onExit);
+      this.proc.stdout.on('data', (d) => { said += d.toString('utf8'); if (/listening/i.test(said)) done(); });
+    });
+    this.proc.stdout.resume();
+    this.root = await this.connect('js-debug');
   }
 
-  request(command, args, ms = REQUEST_MS) {
-    const seq = this.nextSeq++;
+  connect(name) {
     return new Promise((resolve, reject) => {
-      if (!this.send({ seq, type: 'request', command, arguments: args || {} })) { reject(new HttpError(409, '디버거가 끝났습니다')); return; }
-      const timer = setTimeout(() => { this.pending.delete(seq); reject(new HttpError(504, `debugger did not answer ${command}`)); }, ms);
-      this.pending.set(seq, { resolve, reject, timer, command });
+      const s = net.connect(this.sock);
+      const c = new Dap(name, (b) => (s.destroyed ? false : (s.write(b), true)), (m, conn) => this.onMessage(m, conn));
+      s.on('connect', () => resolve(c));
+      s.on('error', (e) => { c.close(); reject(e); });
+      s.on('close', () => c.close());
+      s.on('data', (d) => c.feed(d));
+      c.socket = s;
     });
   }
 
-  onMessage(msg) {
-    if (msg.type === 'response') {
-      const p = this.pending.get(msg.request_seq);
-      if (!p) return;
-      this.pending.delete(msg.request_seq); clearTimeout(p.timer);
-      if (msg.success) p.resolve(msg.body || {});
-      else p.reject(new HttpError(400, cut((msg.body && msg.body.error && msg.body.error.format) || msg.message || `${p.command} failed`, 500)));
-      return;
+  request(command, args, ms) {
+    const c = this.ctl || this.root;
+    if (!c) return Promise.reject(new HttpError(409, '아직 시작하는 중입니다'));
+    return c.request(command, args, ms);
+  }
+
+  // js-debug: the program is up and wants its own connection. Only the first target is
+  // debugged (child processes are not followed).
+  async attachChild(req) {
+    if (this.attaching || this.child || this.ending || this.state === 'ended') { this.root.respond(req, false, 'only one target'); return; }
+    this.attaching = true;
+    this.root.respond(req, true);
+    try {
+      this.child = await this.connect('target');
+      this.ctl = this.child;
+      await this.child.request('initialize', { ...INIT_ARGS, adapterID: 'pwa-node', supportsStartDebuggingRequest: false });
+      const a = req.arguments || {};
+      await this.child.request(a.request === 'attach' ? 'attach' : 'launch', a.configuration || {}, START_MS);
+    } catch (e) {
+      if (this.onConfigFail) this.onConfigFail(e);
     }
-    if (msg.type === 'request') { // reverse requests (runInTerminal, startDebugging): not offered
-      this.send({ seq: this.nextSeq++, type: 'response', request_seq: msg.seq, command: msg.command, success: false, message: 'not supported' });
+  }
+
+  // ---- messages from the adapter
+
+  onMessage(msg, conn) {
+    if (msg.type === 'request') { // reverse requests: startDebugging (js-debug); runInTerminal is not offered
+      if (msg.command === 'startDebugging' && this.cfg.lang === 'node' && conn === this.root) this.attachChild(msg);
+      else conn.respond(msg, false, 'not supported');
       return;
     }
     if (msg.type !== 'event') return;
     const b = msg.body || {};
+    // js-debug's first connection: only output, the launch handshake and the end.
+    if (this.cfg.lang === 'node' && conn === this.root) {
+      if (msg.event === 'initialized') this.root.request('configurationDone', {}).catch(() => {});
+      else if (msg.event === 'output' && b.category !== 'telemetry') {
+        const m = /^Process exited with code (-?\d+)/m.exec(b.output || '');
+        if (m) this.exitCode = Number(m[1]);
+        this.output(b.category, b.output);
+      } else if (msg.event === 'exited') this.exitCode = typeof b.exitCode === 'number' ? b.exitCode : this.exitCode;
+      else if (msg.event === 'terminated') this.terminate(null);
+      return;
+    }
     switch (msg.event) {
       case 'initialized': this.onInitialized(); break;
       case 'stopped': this.onStopped(b); break;
@@ -277,12 +498,11 @@ class DebugSession {
         if (this.state !== 'ended') { this.stop = null; this.setState('running'); }
         break;
       case 'output':
-        if (b.category === 'telemetry' || typeof b.output !== 'string') break;
-        this.emit('output', { category: b.category === 'stderr' ? 'stderr' : b.category === 'stdout' ? 'stdout' : 'console', text: cut(b.output, 16000) });
+        if (b.category !== 'telemetry') this.output(b.category, b.output);
         break;
       case 'breakpoint': this.onBreakpointEvent(b); break;
-      case 'exited': this.exitCode = typeof b.exitCode === 'number' ? b.exitCode : null; break;
-      case 'terminated': this.terminate(null); break;
+      case 'exited': if (typeof b.exitCode === 'number') this.exitCode = b.exitCode; break;
+      case 'terminated': if (this.cfg.lang !== 'node') this.terminate(null); break; // node: the root says when it is over
       case 'process': if (Number.isInteger(b.systemProcessId) && b.systemProcessId > 1) this.programPid = b.systemProcessId; break;
       case 'thread': if (b.reason === 'started' && this.threadId == null) this.threadId = b.threadId; break;
       default: break;
@@ -293,13 +513,11 @@ class DebugSession {
 
   async launch(initialBps) {
     for (const { path: p, lines } of initialBps) this.breakpoints.set(p, lines);
-    this.start();
-    this.caps = await this.request('initialize', {
-      clientID: 'pocket-code', clientName: 'Pocket Code', adapterID: 'debugpy', locale: 'ko',
-      pathFormat: 'path', linesStartAt1: true, columnsStartAt1: true,
-      supportsVariableType: true, supportsRunInTerminalRequest: false, supportsStartDebuggingRequest: false,
-    }, START_MS);
     this.configured = new Promise((resolve, reject) => { this.onConfigured = resolve; this.onConfigFail = reject; });
+    this.configured.catch(() => {});
+    if (this.cfg.lang === 'node') return this.launchNode();
+    this.startPython();
+    this.caps = await this.request('initialize', { ...INIT_ARGS, adapterID: 'debugpy', supportsStartDebuggingRequest: false }, START_MS);
     // debugpy answers launch only after configurationDone, so do not wait for it first.
     const launched = this.request('launch', {
       name: 'Pocket Code', type: 'python', request: 'launch',
@@ -311,7 +529,40 @@ class DebugSession {
     if (this.state === 'starting') this.setState('running');
   }
 
+  async launchNode() {
+    await this.startNode();
+    this.caps = await this.root.request('initialize', { ...INIT_ARGS, adapterID: 'pwa-node', supportsStartDebuggingRequest: true }, START_MS);
+    const cwd = this.cfg.cwd;
+    // js-debug does not pass on the program's exit code here, so node runs under a
+    // small sh wrapper that writes it down (js-debug accepts a script as the runtime).
+    this.exitFile = path.join(RUN_DIR, `exit-${this.id.slice(0, 8)}`);
+    const launched = this.root.request('launch', {
+      name: 'Pocket Code', type: 'pwa-node', request: 'launch',
+      program: this.cfg.program, args: this.cfg.args, cwd, runtimeExecutable: await nodeWrapper(),
+      env: { POCKET_DEBUG_EXIT: this.exitFile },
+      console: 'internalConsole', outputCapture: 'std', stopOnEntry: Boolean(this.cfg.stopOnEntry),
+      // The folder js-debug scans (outFiles, ${workspaceFolder}/**/*.js) for source maps
+      // before the program runs, so .ts breakpoints land; VS Code passes it the same way.
+      __workspaceFolder: cwd, sourceMaps: true,
+      skipFiles: ['<node_internals>/**'], autoAttachChildProcesses: false, showAsyncStacks: true,
+    }, START_MS);
+    let timer;
+    const late = launched.then(() => new Promise((_r, reject) => {
+      timer = setTimeout(async () => {
+        const st = await checkNode().catch(() => ({}));
+        reject(new HttpError(500, `프로그램에 디버거가 붙지 않았습니다 (node ${st.node || '?'})` + (st.warn ? ` — ${st.warn}` : '')));
+      }, ATTACH_MS);
+    }));
+    late.catch(() => {});
+    try {
+      await Promise.race([Promise.all([launched, this.configured]), late]);
+    } finally { clearTimeout(timer); }
+    if (this.state === 'starting') this.setState('running');
+  }
+
   async onInitialized() {
+    // js-debug's target says 'initialized' again after it has attached: just confirm.
+    if (this.initialized) { this.request('configurationDone', {}).catch(() => {}); return; }
     this.initialized = true;
     try {
       for (const [p, lines] of this.breakpoints) await this.sendBreakpoints(p, lines);
@@ -339,6 +590,7 @@ class DebugSession {
       if (it) {
         if (bp.line) it.line = bp.line;
         if (bp.verified != null) it.verified = Boolean(bp.verified);
+        if (bp.verified) it.message = null;
         this.emit('breakpoints', { path: p, items });
       }
     }
@@ -351,17 +603,19 @@ class DebugSession {
     if (this.state === 'ended') return;
     const REASON = { breakpoint: '중단점', step: '한 줄 실행', entry: '시작', exception: '예외', pause: '일시 정지', 'function breakpoint': '중단점', goto: '이동' };
     const what = b.text || b.description || '';
-    const text = b.reason === 'exception' ? '예외' + (what ? ' · ' + what : '') : what || REASON[b.reason] || b.reason || '';
+    const text = b.reason === 'exception' ? '예외' + (what && !/^Paused on exception$/i.test(what) ? ' · ' + what : '')
+      : (b.reason && REASON[b.reason]) || what || b.reason || '';
     this.stop = { threadId: this.threadId, reason: b.reason || 'pause', text: cut(text, 300), frames };
+    this.stops++;
     this.setState('stopped');
   }
 
   async frames(threadId, start, levels) {
     const r = await this.request('stackTrace', { threadId, startFrame: start, levels });
     return (r.stackFrames || []).map((f) => ({
-      id: f.id, name: cut(f.name || '', 200), path: f.source && f.source.path ? f.source.path : null,
+      id: f.id, name: cut(f.name || '', 200), path: f.source && f.source.path && path.isAbsolute(f.source.path) ? f.source.path : null,
       file: f.source ? (f.source.name || (f.source.path ? path.basename(f.source.path) : '')) : '',
-      line: f.line, column: f.column, hint: f.presentationHint || null,
+      line: f.line, column: f.column, hint: f.presentationHint || (f.source && f.source.presentationHint === 'deemphasize' ? 'subtle' : null),
     }));
   }
 
@@ -434,13 +688,67 @@ class DebugSession {
     };
   }
 
+  // The debug console and watch expressions. This runs code in the program, as the
+  // program's own user; that is what it is for.
+  async evaluate(expression, frameId, context) {
+    this.needStopped(); this.touch();
+    const frame = Number.isInteger(frameId) ? frameId : this.stop.frames[0] && this.stop.frames[0].id;
+    const r = await this.request('evaluate', { expression, frameId: frame, context });
+    return { result: cut(String(r.result == null ? '' : r.result), VALUE_MAX), type: r.type ? cut(r.type, 100) : null, ref: r.variablesReference || 0 };
+  }
+
+  // Where it stopped, the stack and the top frame's variables as text for a chat
+  // message. Values of names that look like secrets are masked; the app shows the text
+  // before it goes anywhere.
+  async snapshot() {
+    this.needStopped(); this.touch();
+    const frames = this.stop.frames;
+    const top = frames[0];
+    const lines = [];
+    lines.push(`디버거 상태 (${LANGS[this.cfg.lang]}) · ${this.cfg.program}`);
+    lines.push(`멈춘 이유: ${this.stop.text || this.stop.reason}`);
+    if (top) lines.push(`위치: ${top.path || top.file}:${top.line}`);
+    lines.push('', '호출 스택:');
+    const own = frames.filter((f) => f.path); // not node's internals or other sources without a file
+    for (const f of own.slice(0, 12)) lines.push(`  ${f.name}  (${f.path}:${f.line})`);
+    if (own.length > 12) lines.push(`  … ${own.length - 12}개 더`);
+    if (frames.length > own.length) lines.push(`  (내부 프레임 ${frames.length - own.length}개 생략)`);
+    let masked = 0;
+    if (top) {
+      let scopes = [];
+      try { scopes = (await this.request('scopes', { frameId: top.id })).scopes || []; } catch { /* no variables */ }
+      for (const sc of scopes.filter((s) => !s.expensive && s.variablesReference).slice(0, 2)) {
+        let vars = [];
+        try { vars = (await this.request('variables', { variablesReference: sc.variablesReference })).variables || []; } catch { continue; }
+        vars = vars.filter((v) => !/^(special|function) variables$/i.test(v.name) && v.name !== 'this' && v.name !== '__proto__');
+        if (!vars.length) continue;
+        lines.push('', `${sc.name}:`);
+        for (const v of vars.slice(0, 60)) {
+          const shown = mask(v.name, cut(String(v.value), 300));
+          if (shown !== cut(String(v.value), 300)) masked++;
+          lines.push(`  ${cut(v.name, 100)} = ${shown}`);
+        }
+        if (vars.length > 60) lines.push(`  … ${vars.length - 60}개 더`);
+      }
+    }
+    let text = lines.join('\n');
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes > SNAPSHOT_MAX) {
+      let b = Buffer.from(text, 'utf8').slice(0, SNAPSHOT_MAX - 40).toString('utf8');
+      b = b.replace(/�+$/, '');
+      text = b.slice(0, b.lastIndexOf('\n') > 0 ? b.lastIndexOf('\n') : b.length) + '\n… (8KB에서 잘림)';
+    }
+    return { text, masked, truncated: bytes > SNAPSHOT_MAX };
+  }
+
   // ---- ending
 
   async terminate(why) {
     if (this.state === 'ended' || this.ending) return;
     this.ending = true;
     if (why === 'stopped by user') this.byUser = true; else if (why) this.error = why;
-    try { if (this.proc && this.proc.exitCode == null) await this.request('disconnect', { terminateDebuggee: true }, 3000); } catch { /* going anyway */ }
+    // js-debug: the root connection owns the launch, so it ends the program.
+    try { if (this.root && this.root.open && this.proc && this.proc.exitCode == null) await this.root.request('disconnect', { terminateDebuggee: true }, 3000); } catch { /* going anyway */ }
     setTimeout(() => this.kill(), 1500);
     this.ended(null, null);
   }
@@ -458,15 +766,18 @@ class DebugSession {
       for (const p of pids) { try { process.kill(p, name); } catch { /* gone */ } }
     };
     sig('SIGTERM');
-    setTimeout(() => sig('SIGKILL'), graceMs).unref();
+    setTimeout(() => {
+      sig('SIGKILL');
+      for (const f of [this.sock, this.exitFile]) if (f) fs.rm(f, { force: true }, () => {}); // the wrapper may write it late
+    }, graceMs).unref();
   }
 
-  // Bridge shutdown: the bridge exits in a few seconds, so ask debugpy to end the
+  // Bridge shutdown: the bridge exits in a few seconds, so ask the adapter to end the
   // program without waiting for its answer, then kill what is left.
   stopNow() {
     if (this.state !== 'ended') {
       this.ending = true; this.error = 'bridge stopping';
-      this.send({ seq: this.nextSeq++, type: 'request', command: 'disconnect', arguments: { terminateDebuggee: true } });
+      if (this.root) this.root.send({ seq: this.root.nextSeq++, type: 'request', command: 'disconnect', arguments: { terminateDebuggee: true } });
       this.ended(null, null);
     }
     setTimeout(() => this.kill(800), 600).unref();
@@ -476,15 +787,24 @@ class DebugSession {
     if (errMsg && !this.error) this.error = cut(errMsg, 300);
     if (this.state === 'ended') return;
     if (code != null && code !== 0 && !this.error) this.error = cut(this.err.trim().split('\n').slice(-3).join('\n') || `debugger exited (${code})`, 500);
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new HttpError(409, '디버거가 끝났습니다')); }
-    this.pending.clear();
+    if (this.exitFile) {
+      try {
+        const c = Number(fs.readFileSync(this.exitFile, 'utf8').trim());
+        if (this.exitCode == null && Number.isInteger(c)) this.exitCode = c;
+      } catch { /* the program did not get to the end */ }
+      fs.rm(this.exitFile, { force: true }, () => {});
+    }
+    for (const c of [this.root, this.child]) if (c) c.close();
     if (this.onConfigFail) this.onConfigFail(new HttpError(500, this.error || '디버거가 끝났습니다'));
     this.stop = null;
     this.endedAt = Date.now();
     clearTimeout(this.idleTimer);
     this.setState('ended');
     log('debug: ended', this.id, this.exitCode, this.error || '');
-    setTimeout(() => this.kill(), 1500);
+    setTimeout(() => {
+      for (const c of [this.root, this.child]) if (c && c.socket) c.socket.destroy();
+      this.kill();
+    }, 1500);
     setTimeout(() => { for (const res of this.clients) res.end(); this.clients.clear(); }, 1000).unref();
     setTimeout(() => { if (current === this) current = null; }, KEEP_ENDED_MS).unref();
   }
@@ -521,7 +841,7 @@ function cleanLines(lines) {
 
 let startLock = false;
 async function startSession(b) {
-  if (b.lang !== 'python') throw new HttpError(400, '지금은 Python만 디버깅할 수 있습니다');
+  if (!LANGS[b.lang]) throw new HttpError(400, 'lang must be python or node');
   if (startLock) throw new HttpError(409, '디버거를 시작하는 중입니다');
   startLock = true;
   try { return await startLocked(b); } finally { startLock = false; }
@@ -537,10 +857,15 @@ async function startLocked(b) {
   if (!(await fsp.stat(cwd)).isDirectory()) throw new HttpError(400, 'cwd must be a folder');
   const args = b.args == null ? [] : b.args;
   if (!Array.isArray(args) || args.length > MAX_ARGS || args.some((a) => typeof a !== 'string' || a.length > 4096 || a.includes('\0'))) throw new HttpError(400, 'bad args');
-  const st = await checkPython();
-  if (!st.installed) throw new HttpError(409, `Python 디버거를 쓸 수 없습니다: ${st.reason}`, { missing: 'python', status: st });
+  if (b.lang === 'python') {
+    const st = await checkPython();
+    if (!st.installed) throw new HttpError(409, `Python 디버거를 쓸 수 없습니다: ${st.reason}`, { missing: 'python', status: st });
+  } else {
+    const st = await checkNode();
+    if (!st.installed) throw new HttpError(409, `JavaScript 디버거를 쓸 수 없습니다: ${st.reason}`, { missing: 'node', status: st });
+  }
   const bps = await cleanBreakpointList(b.breakpoints);
-  const s = new DebugSession({ lang: 'python', program, args, cwd, stopOnEntry: Boolean(b.stopOnEntry) });
+  const s = new DebugSession({ lang: b.lang, program, args, cwd, stopOnEntry: Boolean(b.stopOnEntry) });
   current = s;
   try {
     await s.launch(bps);
@@ -558,7 +883,18 @@ function getSession(id) {
 }
 
 async function status() {
-  return { python: await checkPython(), debugpy: DEBUGPY.version, installing: Boolean(installing), session: current ? current.summary() : null };
+  const [python, node] = await Promise.all([checkPython(), checkNode()]);
+  return { python, node, debugpy: DEBUGPY.version, jsDebug: JSDEBUG.version, installing: Boolean(installing), session: current ? current.summary() : null };
+}
+
+// For the app's background notifications (/api/attention): small, polled often.
+function attention() {
+  if (!current || current.state === 'ended') return null;
+  const top = current.stop && current.stop.frames[0];
+  return {
+    id: current.id, state: current.state, stops: current.stops, program: path.basename(current.cfg.program),
+    text: current.stop ? current.stop.text : null, file: top ? top.file || (top.path && path.basename(top.path)) : null, line: top ? top.line : null,
+  };
 }
 
 // Routes under /api/debug. The event stream is wired in server.js (it needs a ticket).
@@ -566,8 +902,8 @@ async function handle(method, parts, b) {
   if (parts.length === 2 && method === 'GET') return status();
   if (parts.length === 2 && method === 'POST') return startSession(b);
   if (parts[2] === 'install' && parts.length === 3 && method === 'POST') {
-    if (b.lang !== 'python') throw new HttpError(400, 'lang must be python');
-    return { python: await installPython() };
+    if (!LANGS[b.lang]) throw new HttpError(400, 'lang must be python or node');
+    return install(b.lang);
   }
   const s = getSession(parts[2]);
   if (parts.length === 3 && method === 'GET') return s.summary();
@@ -583,6 +919,12 @@ async function handle(method, parts, b) {
     if (!Number.isInteger(ref) || ref <= 0) throw new HttpError(400, 'bad ref');
     return s.variables(ref);
   }
+  if (method === 'POST' && parts[3] === 'eval' && parts.length === 4) {
+    if (typeof b.expression !== 'string' || !b.expression.trim() || b.expression.length > EXPR_MAX) throw new HttpError(400, 'bad expression');
+    const ctx = b.context === 'watch' ? 'watch' : 'repl';
+    return s.evaluate(b.expression, b.frame == null ? null : Number(b.frame), ctx);
+  }
+  if (method === 'GET' && parts[3] === 'snapshot' && parts.length === 4) return s.snapshot();
   if (method === 'POST' && parts.length === 4 && ['continue', 'next', 'stepIn', 'stepOut', 'pause', 'stop'].includes(parts[3])) return s.command(parts[3]);
   throw new HttpError(404, 'not found');
 }
@@ -590,7 +932,11 @@ async function handle(method, parts, b) {
 function stopAll() { if (current) current.stopNow(); }
 
 module.exports.DEBUGPY = DEBUGPY;
+module.exports.JSDEBUG = JSDEBUG;
+module.exports.attention = attention;
+module.exports.checkNode = checkNode;
 module.exports.checkPython = checkPython;
 module.exports.getSession = getSession;
 module.exports.handle = handle;
+module.exports.mask = mask;
 module.exports.stopAll = stopAll;

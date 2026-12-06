@@ -523,5 +523,16 @@ body.wide #slash-pop { left: max(14px, calc((100% - 840px) / 2)); right: max(14p
 .dbg-var.full .vv { white-space: pre-wrap; word-break: break-all; }
 .dbg-var[data-depth="1"] { padding-left: 20px; } .dbg-var[data-depth="2"] { padding-left: 34px; } .dbg-var[data-depth="3"] { padding-left: 48px; }
 .dbg-var[data-depth="4"] { padding-left: 62px; } .dbg-var[data-depth="5"] { padding-left: 76px; } .dbg-var[data-depth="6"] { padding-left: 90px; }
+.dbg-suggest { display: inline-flex; align-items: center; gap: 7px; margin: 0 0 6px 4px; padding: 5px 11px; border: 1px solid #5a4d2a; border-radius: 14px; background: #3a3320; color: var(--text); font-size: 12.5px; }
+.dbg-suggest.hidden { display: none; }
+.dbg-suggest .dbg-dot { background: #f5c542; }
+.dbg-snap { max-height: 45vh; font-family: var(--mono); }
+.dbg-console { max-height: 40vh; overflow: auto; }
+.dbg-var.dbg-in .vv { color: var(--muted); }
+.dbg-var.dbg-err .vv, .dbg-var.dbg-err { color: var(--err); }
+.dbg-console .dbg-err .vv { white-space: pre-wrap; word-break: break-word; }
+.dbg-var .dbg-rm { flex: none; width: 28px; height: 24px; font-size: 15px; margin-left: auto; color: var(--muted); }
+.dbg-expr { font-family: var(--mono); font-size: 13px; }
+.sheet-title .btn.small { margin-left: auto; }
 .dbg-var[data-depth="7"] { padding-left: 104px; } .dbg-var[data-depth="8"] { padding-left: 118px; }
 .opt-row .main.mono { font-family: var(--mono); font-size: 13.5px; }

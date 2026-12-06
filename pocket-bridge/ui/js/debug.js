@@ -1,4 +1,5 @@
-// Pocket Code web UI: The debugger (Python): breakpoints, the debug bar, variables, call stack and output.
+// Pocket Code web UI: The debugger (Python, JavaScript/TypeScript): breakpoints, the debug bar,
+// variables, watch expressions, the debug console, call stack, output, and the state for a chat message.
 // One of several classic scripts (ui/js/, order in index.html) sharing one global scope.
 'use strict';
 
@@ -7,13 +8,17 @@
 // The bridge runs the debug adapter (lib/debug.js) and gives plain routes; this file
 // keeps breakpoints per file (localStorage, also when nothing is being debugged),
 // shows the debug bar under the editor, opens the file where the program stopped and
-// fills the debug sheet (variables / call stack / output).
+// fills the debug sheet (variables / console / call stack / output).
 
-const DEBUG_FILE_RE = /\.py$/i;
+const DEBUG_FILE_RE = /\.(py|js|mjs|cjs|ts|mts|cts)$/i;
 const debuggable = (p) => DEBUG_FILE_RE.test(p || '');
+const dbgLang = (p) => (/\.py$/i.test(p || '') ? 'python' : 'node');
+const DBG_LANG_NAME = { python: 'Python', node: 'JavaScript/TypeScript' };
 const BP_KEY = 'pocketBreakpoints';
 const DBG_CFG_KEY = 'pocketDebugConfig';
+const DBG_WATCH_KEY = 'pocketDebugWatch';
 const DBG_OUT_MAX = 200000; // characters of program output kept in the page
+const DBG_CONSOLE_MAX = 100; // console entries kept
 
 const dbg = {
   s: null, // the bridge's summary of the debug session (running, stopped or ended)
@@ -21,6 +26,8 @@ const dbg = {
   out: [], outLen: 0, // [{ category, text }]
   frames: [], frameId: null, // call stack while stopped, and the frame whose variables are shown
   scopes: null, vars: new Map(), open: new Set(), // variablesReference -> { vars, more } | 'loading'
+  watchVals: new Map(), // expression -> { result, type, ref } | { error }
+  console: [], // [{ expr, result, type, error }]
   tab: 'vars', status: null, busy: false, installing: false, startNote: null,
 };
 const dbgLive = () => Boolean(dbg.s && dbg.s.state !== 'ended');
@@ -104,9 +111,17 @@ function splitArgs(s) {
   return out;
 }
 
+// A path typed in the start sheet: relative to the file's folder.
+function dbgResolve(base, p) {
+  const parts = (p.startsWith('/') ? p : base.replace(/\/[^/]*$/, '') + '/' + p).split('/');
+  const out = [];
+  for (const x of parts) { if (x === '..') out.pop(); else if (x && x !== '.') out.push(x); }
+  return '/' + out.join('/');
+}
+
 let dbgStartFile = null;
 function openDebugStart(t) {
-  if (!t || !debuggable(t.path)) { toast('지금은 Python 파일(.py)만 디버깅할 수 있습니다'); return; }
+  if (!t || !debuggable(t.path)) { toast('Python(.py), JavaScript(.js), TypeScript(.ts) 파일을 디버깅할 수 있습니다'); return; }
   dbgStartFile = t.path; dbg.startNote = null;
   if (!dbg.status) refreshDebugStatus();
   openSheet('dbgstart');
@@ -118,32 +133,49 @@ async function refreshDebugStatus() {
 
 function dbgStartSheet() {
   const p = dbgStartFile;
-  const cfg = dbgConfigFor(p) || { args: '', cwd: '', stopOnEntry: false };
+  const lang = dbgLang(p);
+  const isTs = /\.(ts|mts|cts)$/i.test(p);
+  const cfg = dbgConfigFor(p) || { args: '', cwd: '', stopOnEntry: false, run: '' };
   const t = tabFor(p);
-  const out = [h('div', { class: 'sheet-title' }, '디버그 실행', h('span', { class: 'muted' }, 'Python'))];
+  const out = [h('div', { class: 'sheet-title' }, '디버그 실행', h('span', { class: 'muted' }, isTs ? 'TypeScript' : lang === 'node' ? 'JavaScript' : 'Python'))];
   out.push(h('div', { class: 'sheet-note dbg-file' }, p));
   const st = dbg.status;
+  const ls = st && !st.error ? st[lang] : null;
   if (!st) out.push(h('div', { class: 'sheet-note' }, '디버거 확인 중…'));
   else if (st.error) out.push(h('div', { class: 'sheet-note' }, '확인하지 못했습니다: ' + st.error));
-  else if (!st.python.installed) {
-    if (!st.python.python) {
+  else if (!ls) out.push(h('div', { class: 'sheet-note' }, '브리지가 이 언어의 디버거를 모릅니다. 브리지를 업데이트하세요.'));
+  else if (!ls.installed) {
+    if (lang === 'python' && !ls.python) {
       out.push(h('div', { class: 'sheet-note' }, 'Python이 설치되어 있지 않습니다. 왼쪽 메뉴 > 개발 도구 관리에서 Python을 먼저 추가하세요.'));
       return out;
     }
-    out.push(h('div', { class: 'sheet-note' }, `Python 디버거(debugpy ${st.debugpy})가 아직 없습니다. 한 번만 받으면 됩니다 (약 5MB).`));
+    if (lang === 'node' && !ls.node) {
+      out.push(h('div', { class: 'sheet-note' }, 'node가 PATH에 없습니다. 왼쪽 메뉴 > 개발 도구 관리에서 Node.js를 먼저 추가하세요.'));
+      return out;
+    }
+    out.push(h('div', { class: 'sheet-note' }, lang === 'python' ? `Python 디버거(debugpy ${st.debugpy})가 아직 없습니다. 한 번만 받으면 됩니다 (약 5MB).`
+      : `JavaScript 디버거(VS Code js-debug ${st.jsDebug})가 아직 없습니다. 한 번만 받으면 됩니다 (약 1.2MB).`));
+    if (ls.warn) out.push(h('div', { class: 'sheet-note warn-text' }, ls.warn));
     out.push(h('div', { class: 'dbg-actions' }, h('button', {
       class: 'btn primary', disabled: dbg.installing, onclick: async () => {
         dbg.installing = true; renderSheet();
-        try { const r = await api('POST', '/api/debug/install', { lang: 'python' }); dbg.status = { ...dbg.status, python: r.python }; toast('Python 디버거를 설치했습니다'); }
+        try { const r = await api('POST', '/api/debug/install', { lang }); dbg.status = { ...dbg.status, ...r }; toast(`${DBG_LANG_NAME[lang]} 디버거를 설치했습니다`); }
         catch (e) { toast('설치 실패: ' + e.message); }
         dbg.installing = false; if (sheetKind === 'dbgstart') renderSheet();
       },
     }, dbg.installing ? '받는 중…' : '디버거 받기')));
     return out;
   }
-  const args = h('input', { type: 'text', class: 'sheet-input', placeholder: '인자 (예: --verbose input.txt)', value: cfg.args || '', autocapitalize: 'off', spellcheck: 'false' });
-  const cwd = h('input', { type: 'text', class: 'sheet-input', placeholder: '작업 폴더 (비우면 파일이 있는 폴더)', value: cfg.cwd || '', autocapitalize: 'off', spellcheck: 'false' });
+  if (ls.warn) out.push(h('div', { class: 'sheet-note warn-text' }, ls.warn));
+  const input = (ph, v) => h('input', { type: 'text', class: 'sheet-input', placeholder: ph, value: v || '', autocapitalize: 'off', spellcheck: 'false' });
+  const run = isTs ? input('예: out/main.js (비우면 이 .ts를 node가 바로 실행)', cfg.run) : null;
+  const args = input('인자 (예: --verbose input.txt)', cfg.args);
+  const cwd = input('작업 폴더 (비우면 파일이 있는 폴더)', cfg.cwd);
   const entry = h('input', { type: 'checkbox' }); entry.checked = Boolean(cfg.stopOnEntry);
+  if (isTs) {
+    out.push(h('div', { class: 'sheet-label' }, '실행할 파일'), run,
+      h('div', { class: 'sheet-note' }, 'tsc --sourceMap으로 만든 .js를 적으면 이 .ts의 중단점에서 멈춥니다. 비우면 node가 .ts를 직접 실행합니다 (node 22.18 이상, enum 등 일부 문법 제외).'));
+  }
   out.push(h('div', { class: 'sheet-label' }, '인자'), args, h('div', { class: 'sheet-label' }, '작업 폴더'), cwd,
     h('label', { class: 'dbg-check' }, entry, '첫 줄에서 멈추기'));
   const n = bpLinesFor(p).length;
@@ -153,7 +185,7 @@ function dbgStartSheet() {
   if (dbg.startNote) out.push(h('div', { class: 'sheet-note warn-text' }, dbg.startNote));
   out.push(h('div', { class: 'dbg-actions' }, h('button', {
     class: 'btn primary', disabled: dbg.busy, onclick: () => {
-      const c = { args: args.value.trim(), cwd: cwd.value.trim(), stopOnEntry: entry.checked };
+      const c = { args: args.value.trim(), cwd: cwd.value.trim(), stopOnEntry: entry.checked, run: run ? run.value.trim() : '' };
       dbgConfigSave(p, c);
       startDebug(p, c);
     },
@@ -165,8 +197,15 @@ async function startDebug(p, c) {
   if (dbg.busy) return;
   dbg.busy = true; dbg.startNote = null; renderSheet();
   try {
-    const body = { lang: 'python', program: p, args: splitArgs(c.args), stopOnEntry: c.stopOnEntry, breakpoints: bpAll(), replace: dbgLive() };
-    if (c.cwd) body.cwd = c.cwd;
+    const program = c.run ? dbgResolve(p, c.run) : p;
+    const body = { lang: dbgLang(p), program, args: splitArgs(c.args), stopOnEntry: c.stopOnEntry, breakpoints: bpAll(), replace: dbgLive() };
+    if (c.cwd) body.cwd = dbgResolve(p, c.cwd);
+    else if (c.run) { // the folder holding both (src/ and dist/): js-debug looks for source maps under it
+      const a = p.split('/').slice(0, -1); const b = program.split('/').slice(0, -1);
+      let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+      // Not a far-off ancestor (/, /root): js-debug would scan all of it for source maps.
+      body.cwd = i >= 3 ? a.slice(0, i).join('/') : b.join('/');
+    }
     const r = await api('POST', '/api/debug', body);
     closeSheet();
     attachDebug(r, true);
@@ -184,7 +223,8 @@ function attachDebug(summary, fresh) {
   clearTimeout(dbg.retry);
   clearExecLines();
   dbg.s = summary; dbg.lastSeq = 0; dbg.frames = []; dbg.frameId = null; dbg.scopes = null; dbg.vars.clear(); dbg.open.clear();
-  if (fresh) { dbg.out = []; dbg.outLen = 0; dbg.tab = 'vars'; }
+  if (fresh) { dbg.out = []; dbg.outLen = 0; dbg.tab = 'vars'; dbg.console = []; }
+  dbg.watchVals = new Map();
   // The stream replays from the start (for the output); state events up to this summary are old news.
   dbg.stateFrom = summary.lastSeq || 0;
   onDebugState(summary);
@@ -232,6 +272,8 @@ function onDebugState(s) {
   dbg.s = s;
   if (s.state === 'stopped' && s.stop) {
     dbg.frames = []; dbg.frameId = null; dbg.scopes = null; dbg.vars.clear();
+    dbg.watchVals = new Map(); // values of the last stop are not this one's
+    for (const c of dbg.console) c.ref = 0; // and their variable refs mean other objects now
     loadStack().then(() => {
       if (dbg.s !== s) return;
       showStopLine();
@@ -272,8 +314,69 @@ async function loadScopes(frameId) {
     if (dbg.frameId !== frameId) return;
     dbg.scopes = r.scopes || [];
     const first = dbg.scopes.find((s) => !s.expensive);
-    if (first) { dbg.open.add(first.ref); await loadVars(first.ref); }
+    await Promise.all([first ? (dbg.open.add(first.ref), loadVars(first.ref)) : null, evalWatches(frameId)]);
   } catch (e) { if (e.status !== 409) toast('변수: ' + e.message); }
+}
+
+// ---- watch expressions (kept in the page, per language) and the debug console
+
+function watchList() { try { const all = JSON.parse(load(DBG_WATCH_KEY) || '{}') || {}; return Array.isArray(all[dbg.s && dbg.s.lang]) ? all[dbg.s.lang] : []; } catch { return []; } }
+function watchSave(list) {
+  let all = {}; try { all = JSON.parse(load(DBG_WATCH_KEY) || '{}') || {}; } catch { /* reset */ }
+  all[dbg.s.lang] = list.slice(0, 20);
+  store(DBG_WATCH_KEY, JSON.stringify(all));
+}
+async function evalOne(expression, context, frameId) {
+  try { return await api('POST', `/api/debug/${dbg.s.id}/eval`, { expression, context, frame: frameId }); }
+  catch (e) { return { error: e.message }; }
+}
+async function evalWatches(frameId) {
+  const list = watchList();
+  const vals = await Promise.all(list.map((x) => evalOne(x, 'watch', frameId)));
+  if (dbg.frameId !== frameId) return;
+  dbg.watchVals = new Map(list.map((x, i) => [x, vals[i]]));
+}
+async function addWatch(expr) {
+  const list = watchList().filter((x) => x !== expr);
+  list.push(expr); watchSave(list);
+  if (dbg.s && dbg.s.state === 'stopped') dbg.watchVals.set(expr, await evalOne(expr, 'watch', dbg.frameId));
+  if (sheetKind === 'debug') renderSheet();
+}
+function removeWatch(expr) { watchSave(watchList().filter((x) => x !== expr)); dbg.watchVals.delete(expr); renderSheet(); }
+
+async function runConsole(expr) {
+  const r = await evalOne(expr, 'repl', dbg.frameId);
+  dbg.console.push({ expr, ...r });
+  if (dbg.console.length > DBG_CONSOLE_MAX) dbg.console.shift();
+  if (r.ref) dbg.open.delete(r.ref);
+  if (sheetKind === 'debug') renderSheet();
+}
+
+// ---- the debugger's state for a chat message (the bridge masks secret-looking values)
+
+let dbgSnap = null; // { text, masked, truncated } | { error } | null while loading
+function openDebugSnapshot() {
+  if (!dbg.s || dbg.s.state !== 'stopped') { toast('프로그램이 멈춰 있을 때 첨부할 수 있습니다'); return; }
+  dbgSnap = null;
+  openSheet('dbgsnap');
+  api('GET', `/api/debug/${dbg.s.id}/snapshot`).then((r) => { dbgSnap = r; }, (e) => { dbgSnap = { error: e.message }; })
+    .then(() => { if (sheetKind === 'dbgsnap') renderSheet(); });
+}
+function dbgSnapSheet() {
+  const out = [h('div', { class: 'sheet-title' }, '디버그 상태 첨부', h('span', { class: 'muted' }, '보내기 전에 확인하세요'))];
+  if (!dbgSnap) { out.push(h('div', { class: 'sheet-note' }, '불러오는 중…')); return out; }
+  if (dbgSnap.error) { out.push(h('div', { class: 'sheet-note warn-text' }, dbgSnap.error)); return out; }
+  out.push(h('div', { class: 'sheet-note' }, `멈춘 위치, 호출 스택, 지역 변수입니다. 입력창에 넣은 뒤 고치거나 지울 수 있습니다.${dbgSnap.masked ? ` 비밀번호·토큰·키로 보이는 값 ${dbgSnap.masked}개는 ***로 가렸습니다.` : ''}${dbgSnap.truncated ? ' 8KB를 넘는 부분은 잘랐습니다.' : ''}`));
+  out.push(h('pre', { class: 'dbg-out dbg-snap' }, dbgSnap.text));
+  out.push(h('div', { class: 'dbg-actions' },
+    h('button', { class: 'btn', onclick: () => closeSheet() }, '취소'),
+    h('button', {
+      class: 'btn primary', onclick: () => {
+        const text = dbgSnap.text; closeSheet();
+        insertText('\n```\n' + text + '\n```\n');
+      },
+    }, '입력창에 넣기')));
+  return out;
 }
 
 async function loadVars(ref) {
@@ -306,6 +409,8 @@ async function debugCommand(cmd) {
 // ---- the debug bar (under the editor)
 
 function renderDebugBar() {
+  const chip = $('#chip-dbg');
+  if (chip) chip.classList.toggle('hidden', !(dbg.s && dbg.s.state === 'stopped'));
   const bar = $('#dbg-bar');
   if (!bar) return;
   const s = dbg.s;
@@ -341,8 +446,9 @@ function debugSheet() {
   const steps = s.state === 'ended' ? null : h('div', { class: 'dbg-steps' },
     ...[['▶', 'continue'], ['⤼', 'next'], ['⤓', 'stepIn'], ['⤒', 'stepOut']].map(([l, c]) => h('button', { class: 'btn small', disabled: !stopped, onclick: () => debugCommand(c) }, l)),
     h('button', { class: 'btn small', onclick: () => debugCommand('stop') }, '■'));
-  const out = [h('div', { class: 'sheet-title' }, '디버그', h('span', { class: 'muted' }, baseName(s.program))), steps,
-    h('div', { class: 'seg dbg-seg' }, seg('vars', '변수'), seg('stack', '호출 스택'), seg('out', `출력${dbg.out.length ? ' ·' : ''}`))];
+  const out = [h('div', { class: 'sheet-title' }, h('span', null, '디버그 ', h('span', { class: 'muted' }, baseName(s.program))),
+    stopped ? h('button', { class: 'btn small', title: '멈춘 위치·스택·변수를 채팅 입력창에', onclick: () => openDebugSnapshot() }, '채팅에 첨부') : null), steps,
+    h('div', { class: 'seg dbg-seg' }, seg('vars', '변수'), seg('console', '콘솔'), seg('stack', '호출 스택'), seg('out', `출력${dbg.out.length ? ' ·' : ''}`))];
   if (dbg.tab === 'out') {
     const pre = h('pre', { class: 'dbg-out' }, ...dbg.out.map((o) => h('span', { class: 'o-' + o.category }, o.text)));
     if (!dbg.out.length) pre.append(h('span', { class: 'o-console' }, '(아직 출력이 없습니다)'));
@@ -363,12 +469,59 @@ function debugSheet() {
     }
     return out.filter(Boolean);
   }
+  if (dbg.tab === 'console') {
+    const log = h('div', { class: 'dbg-vars dbg-console' });
+    if (!dbg.console.length) log.append(h('div', { class: 'dbg-var muted' }, '식을 입력하면 멈춘 프레임에서 계산합니다 (예: len(items), user.name). 프로그램 안에서 실행되므로 값을 바꿀 수도 있습니다.'));
+    for (const c of dbg.console) {
+      log.append(h('div', { class: 'dbg-var dbg-in' }, h('span', { class: 'tw' }, '›'), h('span', { class: 'vv' }, c.expr)));
+      if (c.error) log.append(h('div', { class: 'dbg-var dbg-err' }, h('span', { class: 'tw' }, ''), h('span', { class: 'vv' }, c.error)));
+      else log.append(varNode({ name: '', value: c.result, type: c.type, ref: c.ref }, 0));
+    }
+    out.push(log, exprInput('식 (Enter로 실행)', (v) => runConsole(v), 'console'));
+    requestAnimationFrame(() => { log.scrollTop = log.scrollHeight; });
+    return out.filter(Boolean);
+  }
   if (!dbg.scopes) { out.push(h('div', { class: 'sheet-note' }, '불러오는 중…')); return out.filter(Boolean); }
-  const SCOPE_KO = { Locals: '지역 변수', Globals: '전역 변수' };
+  const SCOPE_KO = { Locals: '지역 변수', Globals: '전역 변수', Local: '지역 변수', Global: '전역 변수', Closure: '클로저', Script: '스크립트', Block: '블록' };
+  const watch = h('div', { class: 'dbg-vars' }, h('div', { class: 'dbg-var scope' }, h('span', { class: 'tw' }, ''), h('span', { class: 'vn' }, '조사식')));
+  for (const x of watchList()) {
+    const r = dbg.watchVals.get(x);
+    const node = varNode({ name: x, value: !r ? '…' : r.error ? r.error : r.result, type: r && r.type, ref: r && !r.error ? r.ref : 0 }, 1);
+    const rm = h('button', { class: 'icon-btn dbg-rm', title: '조사식 지우기', onclick: (e) => { e.stopPropagation(); removeWatch(x); } }, '×');
+    node.firstChild.append(rm);
+    if (r && r.error) node.firstChild.classList.add('dbg-err');
+    watch.append(node);
+  }
+  watch.append(exprInput('조사식 추가 (예: total * 2)', (v) => addWatch(v), 'watch'));
+  out.push(watch);
   const tree = h('div', { class: 'dbg-vars' });
   for (const sc of dbg.scopes) tree.append(varNode({ name: SCOPE_KO[sc.name] || sc.name, value: '', ref: sc.ref, scope: true }, 0));
   out.push(tree);
   return out.filter(Boolean);
+}
+
+// A one-line input that runs `fn(text)` on Enter. The sheet is drawn again afterwards,
+// so the new input gets the focus back (the keyboard stays up for the next one).
+// What is typed survives the sheet being drawn again (a stop, the stack arriving), and
+// so does the focus.
+const dbgDrafts = {};
+function exprInput(ph, fn, key) {
+  const had = document.activeElement && document.activeElement.dataset && document.activeElement.dataset.expr === key;
+  const i = h('input', { type: 'text', class: 'sheet-input dbg-expr', placeholder: ph, autocapitalize: 'off', autocomplete: 'off', spellcheck: 'false', enterkeyhint: 'go', 'data-expr': key });
+  i.value = dbgDrafts[key] || '';
+  i.addEventListener('input', () => { dbgDrafts[key] = i.value; });
+  i.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    const v = i.value.trim();
+    if (!v || v.length > 2000) return;
+    i.value = ''; dbgDrafts[key] = '';
+    dbg.refocus = { key, at: Date.now() };
+    fn(v);
+  });
+  const again = dbg.refocus && dbg.refocus.key === key && Date.now() - dbg.refocus.at < 5000;
+  if (had || again) requestAnimationFrame(() => { if (i.isConnected) { i.focus({ preventScroll: true }); dbg.refocus = null; } });
+  return i;
 }
 
 function varNode(v, depth) {
@@ -406,6 +559,8 @@ async function resumeDebug() {
     if (st.session && !dbg.s) attachDebug(st.session, true);
   } catch { /* an older bridge without the debugger */ }
 }
+
+{ const chip = $('#chip-dbg'); if (chip) chip.onclick = () => openDebugSnapshot(); }
 
 document.addEventListener('keydown', (e) => {
   if (!dbg.s || dbg.s.state === 'ended' || !viewerShown()) return;

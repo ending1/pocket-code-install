@@ -147,6 +147,13 @@ async function doctor() {
     const d = await timed(Debug.checkPython(), 25000, 'debugpy').catch((e) => ({ installed: false, reason: e.message }));
     add('debug', '디버거 (Python)', d.installed ? 'ok' : 'info', d.installed ? `debugpy ${d.debugpy} · Python ${d.python}` : `없음 (${d.reason}). .py 파일 편집기 ⋯ > 디버그 실행에서 받을 수 있습니다`);
   }
+  {
+    const d = await timed(Debug.checkNode(), 25000, 'node').catch((e) => ({ installed: false, reason: e.message }));
+    if (d.node) {
+      add('debug-js', '디버거 (JavaScript/TypeScript)', d.installed && !d.warn ? 'ok' : d.warn ? 'warn' : 'info',
+        d.installed ? `js-debug ${d.jsDebug} · node ${d.node}${d.warn ? ` · ${d.warn}` : ''}` : `없음 (${d.reason}). .js/.ts 파일 편집기 ⋯ > 디버그 실행에서 받을 수 있습니다${d.warn ? ` · ${d.warn}` : ''}`);
+    }
+  }
 
   return { at: Date.now(), checks };
 }

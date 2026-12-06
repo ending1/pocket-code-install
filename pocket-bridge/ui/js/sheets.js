@@ -130,6 +130,7 @@ function renderSheet() {
   else if (sheetKind === 'sessmenu') el.replaceChildren(...sessMenuSheet());
   else if (sheetKind === 'debug') el.replaceChildren(...debugSheet());
   else if (sheetKind === 'dbgstart') el.replaceChildren(...dbgStartSheet());
+  else if (sheetKind === 'dbgsnap') el.replaceChildren(...dbgSnapSheet());
 }
 
 let showMoreModels = false;
