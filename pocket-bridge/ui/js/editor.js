@@ -323,7 +323,8 @@ async function loadTab(t, size) {
     show(host);
     const make = CM ? CM.createEditor : plainEditor;
     t.ed = make({ parent: host, doc: text, path: f.path, readOnly: true, wrap: t.wrap, complete: completePref(), onChange: () => onEdited(t),
-      lsp: CM && LSP_FILE_RE.test(f.path) ? makeLsp(t) : null });
+      lsp: CM && LSP_FILE_RE.test(f.path) ? makeLsp(t) : null, ...(CM ? debugEditorOpts(t, f.path) : {}) });
+    debugTabReady(t);
     if (t.goto && t.ed.jumpTo) { const [ln, col] = t.goto; requestAnimationFrame(() => t.ed.jumpTo(ln, col)); }
     t.goto = null;
     if (t.legacy) setNote(t, { kind: 'info', text: `${t.legacy} 파일입니다. 저장하면 글자가 깨질 수 있어 여기서는 읽기만 됩니다.` });
@@ -588,6 +589,7 @@ function edMoreSheet() {
     nav ? row('정의로 이동', wordSub, () => { closeSheet(); goToDefinition(t); }, 'F12') : null,
     nav ? row('사용처 찾기', wordSub, () => { closeSheet(); findUses(t); }, 'Shift+F12') : null,
     nav ? row('프로젝트에서 찾아 바꾸기', word ? `‘${word}’로 시작` : '여러 파일을 한꺼번에', () => { closeSheet(); replaceFromEditor(t); }, 'Ctrl+Shift+H') : null,
+    t.ed.setExecLine && debuggable(t.path) ? row('디버그 실행', dbgLive() ? '디버깅 중 · 끝내고 새로 시작' : 'Python · 줄 번호를 누르면 중단점', () => { closeSheet(); openDebugStart(t); }) : null,
     row('줄 이동', null, () => { closeSheet(); if (t.showingDiff) toggleDiff(t); t.ed.gotoLine(); }, 'Ctrl+Alt+G'),
     h('div', { class: 'sheet-sep' }),
     row('자동 줄바꿈', null, () => { t.wrap = !t.wrap; t.ed.setWrap(t.wrap); store('pocketEditorWrap', t.wrap ? '1' : '0'); renderSheet(); }, null, t.wrap),

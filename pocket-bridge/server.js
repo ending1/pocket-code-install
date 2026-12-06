@@ -21,7 +21,7 @@ const { spawn, execFile } = require('child_process');
 const readline = require('readline');
 
 const {
-  BRIDGE_IS_ROOT, CLAUDE_USER, CONFIG, CONTROL_TIMEOUT_MS, EFFORTS, HttpError, MODEL_RE,
+  BRIDGE_IS_ROOT, CLAUDE_USER, asUser: runAsUser, CONFIG, CONTROL_TIMEOUT_MS, EFFORTS, HttpError, MODEL_RE,
   PERMISSION_MODES, ROOTS, TICKET_TTL_MS, TOKEN_FILE, USER_NOTE, authorized, checkImages,
   cleanName, convNames, initRoots, issueTicket, log, normMode, readJson, safePath, saveNames,
   sendJson, serverProof, useTicket
@@ -34,9 +34,10 @@ const History = require('./lib/history');
 const Lsp = require('./lib/lsp');
 const Models = require('./lib/models');
 const Terminals = require('./lib/terminals');
+const Debug = require('./lib/debug');
 const Update = require('./lib/update');
 
-const VERSION = '0.18.0';
+const VERSION = '0.19.0';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
 
@@ -103,12 +104,8 @@ class Session {
 
     // File checkpoints: lets the app list Claude's changes and put files back (rewind_files).
     const env = { ...process.env, DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING: 'true' };
-    const opts = { cwd: this.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] };
-    if (asUser) {
-      // HOME stays /root: the same Claude login, settings, history and project files.
-      Object.assign(opts, { uid: CLAUDE_USER.uid, gid: CLAUDE_USER.gid });
-      Object.assign(env, { USER: CLAUDE_USER.name, LOGNAME: CLAUDE_USER.name });
-    }
+    const opts0 = { cwd: this.cwd, env, stdio: ['pipe', 'pipe', 'pipe'] };
+    const opts = asUser ? runAsUser(opts0) : opts0;
     this.proc = spawn(CONFIG.claudeBin, args, opts);
     this.proc.on('error', (e) => this.push({ kind: 'bridge_error', message: 'spawn failed: ' + e.message }));
     readline.createInterface({ input: this.proc.stdout }).on('line', (l) => this.onLine(l));
@@ -638,9 +635,11 @@ async function handle(req, res) {
   if (parts[0] !== 'api') return sendJson(res, 404, { error: 'not found' });
   const isEvents = method === 'GET' && parts[1] === 'sessions' && parts[3] === 'events' && parts.length === 4;
   const isTermStream = method === 'GET' && parts[1] === 'term' && parts[3] === 'stream' && parts.length === 4;
+  const isDebugStream = method === 'GET' && parts[1] === 'debug' && parts[3] === 'events' && parts.length === 4;
   const ok = isEvents && !req.headers.authorization ? useTicket(url.searchParams.get('ticket'), parts[2])
     : isTermStream && !req.headers.authorization ? useTicket(url.searchParams.get('ticket'), 'term:' + parts[2])
-      : authorized(req);
+      : isDebugStream && !req.headers.authorization ? useTicket(url.searchParams.get('ticket'), 'debug:' + parts[2])
+        : authorized(req);
   if (!ok) return sendJson(res, 401, { error: 'unauthorized' });
 
   // --- info
@@ -770,6 +769,27 @@ async function handle(req, res) {
     return sendJson(res, 404, { error: 'not found' });
   }
 
+  // --- debugger
+  if (parts[1] === 'debug') {
+    if (parts[3] === 'ticket' && parts.length === 4 && method === 'POST') {
+      const d = Debug.getSession(parts[2]);
+      return sendJson(res, 201, { ticket: issueTicket('debug:' + d.id), ttlMs: TICKET_TTL_MS });
+    }
+    if (isDebugStream) {
+      const d = Debug.getSession(parts[2]);
+      res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
+      res.write('retry: 2000\n\n');
+      d.replay(res, Number(url.searchParams.get('since') || 0));
+      if (d.state === 'ended') { res.end(); return; } // nothing more will come
+      d.clients.add(res);
+      const hb = setInterval(() => res.write(': ping\n\n'), 15000);
+      req.on('close', () => { clearInterval(hb); d.clients.delete(res); });
+      return;
+    }
+    const b = method === 'POST' ? await readJson(req) : Object.fromEntries(url.searchParams);
+    return sendJson(res, method === 'POST' && parts.length === 2 ? 201 : 200, await Debug.handle(method, parts, b));
+  }
+
   // --- models and plan usage
   if (method === 'GET' && url.pathname === '/api/models') return sendJson(res, 200, { models: Models.MODELS });
   if (method === 'GET' && url.pathname === '/api/commands') return sendJson(res, 200, { commands: COMMANDS });
@@ -880,6 +900,7 @@ function shutdown() {
   shuttingDown = true;
   for (const s of sessions.values()) s.close();
   for (const t of [...Terminals.terms.values()]) t.close();
+  Debug.stopAll();
   // Before the exit below: a JDT LS left running would hold its workspace lock (and 1GB).
   for (const l of [...Lsp.lspServers.values()]) l.stop(1500);
   Account.stopLogin('cancelled');

@@ -65,6 +65,14 @@ const CLAUDE_USER = (() => {
   } catch { return null; }
 })();
 const BRIDGE_IS_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
+// spawn() options that run a program as the normal user (Claude, the debugger and its
+// program). HOME stays /root: the same Claude login, settings and project files. Adds
+// nothing when there is no normal user to run as (not root, or not in proot).
+function asUser(opts) {
+  if (!CLAUDE_USER) return opts;
+  const env = { ...(opts.env || process.env), USER: CLAUDE_USER.name, LOGNAME: CLAUDE_USER.name };
+  return { ...opts, uid: CLAUDE_USER.uid, gid: CLAUDE_USER.gid, env };
+}
 const USER_NOTE = '이 세션의 Claude는 일반 사용자 계정으로 실행됩니다. 파일은 그대로 읽고 쓸 수 있지만 apt, dpkg 같은 root 전용 명령은 실패합니다. 그런 명령이 꼭 필요하면 직접 실행하지 말고, 사용자에게 Pocket Code 앱의 터미널(>_)에서 실행해 달라고 정확한 명령을 알려 주세요.';
 
 const PERMISSION_MODES = new Set(['acceptEdits', 'auto', 'bypassPermissions', 'manual', 'dontAsk', 'plan']);
@@ -254,6 +262,7 @@ module.exports.ROOTS = ROOTS;
 module.exports.TICKET_TTL_MS = TICKET_TTL_MS;
 module.exports.TOKEN_FILE = TOKEN_FILE;
 module.exports.USER_NOTE = USER_NOTE;
+module.exports.asUser = asUser;
 module.exports.authorized = authorized;
 module.exports.checkImages = checkImages;
 module.exports.cleanName = cleanName;

@@ -128,6 +128,8 @@ function renderSheet() {
   else if (sheetKind === 'changes') el.replaceChildren(...changesSheet());
   else if (sheetKind === 'doctor') el.replaceChildren(...doctorSheet());
   else if (sheetKind === 'sessmenu') el.replaceChildren(...sessMenuSheet());
+  else if (sheetKind === 'debug') el.replaceChildren(...debugSheet());
+  else if (sheetKind === 'dbgstart') el.replaceChildren(...dbgStartSheet());
 }
 
 let showMoreModels = false;

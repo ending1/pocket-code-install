@@ -15,6 +15,7 @@ async function start() {
   $('#root-select').replaceChildren(...state.info.roots.map((r) => h('option', { value: r }, r)));
   loadModels();
   fetchUsage();
+  resumeDebug();
   // A quiet look for a newer version at most twice a day; the drawer row shows "새 버전".
   if (Date.now() - Number(load('pocketUpdateAt') || 0) > 12 * 3600 * 1000) setTimeout(() => checkUpdate(true), 8000);
   // Not signed in yet (a fresh install): show the sign-in sheet first.

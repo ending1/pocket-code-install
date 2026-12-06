@@ -10,6 +10,7 @@ const {
 } = require('./core');
 const Account = require('./account');
 const Lsp = require('./lsp');
+const Debug = require('./debug');
 const Models = require('./models');
 const Server = require('../server');
 const Update = require('./update');
@@ -141,6 +142,11 @@ async function doctor() {
   const tools = ['git', 'svn', 'java', 'mvn', 'python3', 'ssh'];
   const have = tools.filter(onPath);
   add('tools', '개발 도구', 'info', `있음: ${have.join(', ') || '없음'}${have.length < tools.length ? ` · 없음: ${tools.filter((t) => !have.includes(t)).join(', ')}` : ''}`, 'tools');
+
+  if (have.includes('python3')) {
+    const d = await timed(Debug.checkPython(), 25000, 'debugpy').catch((e) => ({ installed: false, reason: e.message }));
+    add('debug', '디버거 (Python)', d.installed ? 'ok' : 'info', d.installed ? `debugpy ${d.debugpy} · Python ${d.python}` : `없음 (${d.reason}). .py 파일 편집기 ⋯ > 디버그 실행에서 받을 수 있습니다`);
+  }
 
   return { at: Date.now(), checks };
 }
