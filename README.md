@@ -68,7 +68,9 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main/in
 | 파일 | 내용 |
 |---|---|
 | `install.sh` | 설치 스크립트 |
-| `bridge/` | 휴대폰 안에서 Claude Code와 앱을 이어 주는 서버(Node.js)와 화면 |
+| `pocket-bridge/` | 휴대폰 안에서 Claude Code와 앱을 이어 주는 서버(Node.js)와 화면 |
+| `bridge.json` | 앱의 업데이트 메뉴가 읽는 최신 버전과 파일 목록 |
+| `bridge/`, `version.json` | 브리지 0.16 이하가 업데이트할 때 읽는 예전 위치(0.17.0에 고정, 거기서 다시 업데이트하면 최신으로) |
 | `PocketCode.apk` | 안드로이드 앱 |
 
 ## 라이선스
