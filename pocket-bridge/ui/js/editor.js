@@ -234,7 +234,7 @@ function activateTab(t) {
   t.el.classList.remove('hidden');
   t.usedAt = Date.now();
   renderTabs();
-  if (t.kind === 'text') checkTab(t);
+  if (t.kind === 'text' || t.kind === 'doc') checkTab(t);
 }
 
 function newTab(p, kind, label) {
@@ -347,7 +347,7 @@ async function loadTab(t, size) {
 }
 
 // Hangul documents: the bridge pulls out the text; shown read only (search works), the phone's app for the real look.
-async function showDocText(t, p, sizeText, show, stale) {
+async function showDocText(t, p, sizeText, show, stale, reloaded = false) {
   if (t.ed) { t.ed.destroy(); t.ed = null; }
   let d;
   try { d = await api('GET', '/api/fs/doctext?' + q({ path: p })); } catch (e) {
@@ -360,7 +360,7 @@ async function showDocText(t, p, sizeText, show, stale) {
   let CM = null;
   try { CM = await loadCM(); } catch { /* the plain view */ }
   if (stale()) return;
-  t.kind = 'doc'; t.path = d.path;
+  t.kind = 'doc'; t.path = d.path; t.mtime = d.mtime || 0; t.size = d.size;
   const host = h('div', { class: 'ed-host' });
   show(host);
   const text = d.text || '(글자가 없는 문서입니다)';
@@ -368,8 +368,8 @@ async function showDocText(t, p, sizeText, show, stale) {
   const actions = [];
   if (t.ed.toggleSearch) actions.push(['찾기', () => t.ed.toggleSearch()]);
   actions.push(['입력창에 넣기', () => { insertText('\n' + text.slice(0, 20000) + '\n'); toast(text.length > 20000 ? '앞부분 2만 자를 입력창에 넣었습니다' : '글자를 입력창에 넣었습니다'); }]);
-  actions.push([NATIVE ? '앱으로 열기' : '내려받기', () => openExternal(p), true]);
-  setNote(t, { kind: 'info', text: `${d.format} 글자만 보기 · 서식·그림 없음, 표 칸은 |${d.truncated ? ' · 앞부분만' : ''}`, actions });
+  // (앱으로 열기 is already in the bar above)
+  setNote(t, { kind: 'info', text: `${d.format} 글자만 · 서식·그림 없음 · 표 칸은 |${d.truncated ? ' · 앞부분만' : ''}${reloaded ? ' · 파일이 바뀌어 새로 읽음' : ''}`, actions });
   if (t.id === state.activeTab) renderTabs();
 }
 
@@ -433,7 +433,20 @@ function showConflict(t, c) {
 }
 
 // Re-reads a text tab if the file changed on disk since it was loaded or saved.
+// A document shown as text: read it again when the file changed (Claude or another app wrote it).
+async function checkDoc(t) {
+  t.checking = true;
+  try {
+    const s = await api('GET', '/api/fs/stat?' + q({ path: t.path }));
+    if (!s.exists) { setNote(t, { kind: 'warn', text: '파일이 지워졌습니다. 보이는 글자는 지워지기 전 것입니다.' }); return; }
+    if (Math.abs(s.mtime - t.mtime) <= 1 && s.size === t.size) return;
+    const my = ++t.seq; const stale = () => my !== t.seq;
+    await showDocText(t, t.path, '', (...nodes) => { t.el.replaceChildren(...nodes); }, stale, true);
+  } catch { /* offline or gone: try again next time */ } finally { t.checking = false; }
+}
+
 async function checkTab(t) {
+  if (t && t.kind === 'doc' && t.ed && !t.checking) return checkDoc(t);
   if (!t || t.kind !== 'text' || !t.ed || t.checking) return;
   t.checking = true;
   try {

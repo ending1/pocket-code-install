@@ -335,7 +335,7 @@ async function readDoc(p) {
   const buf = await fsp.readFile(real);
   try {
     const r = await textOf(buf);
-    return { path: real, size: st.size, format: r.format, text: tidy(r.lines).join('\n'), truncated: Boolean(r.truncated) };
+    return { path: real, size: st.size, mtime: st.mtimeMs, format: r.format, text: tidy(r.lines).join('\n'), truncated: Boolean(r.truncated) };
   } catch (e) {
     if (e instanceof DocError) throw new HttpError(422, e.message);
     throw new HttpError(422, '문서를 읽지 못했습니다: ' + String(e.message || e).slice(0, 200));

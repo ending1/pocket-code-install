@@ -309,8 +309,13 @@ function sqlCopyTsv() {
   copyText(text).then(() => toast(`${r.rowCount}행을 복사했습니다`), () => toast('복사하지 못했습니다'));
 }
 // CSV of the rows shown (what "더 받기" fetched), UTF-8 with a BOM so spreadsheet apps read Korean.
-function sqlCsv(r) {
-  const esc = (v) => { const t = cellText(v); if (t === null) return ''; return /[",\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+// A text cell that a spreadsheet app would run as a formula (=, +, -, @, tab, CR first) gets a
+// leading ' unless it is a plain number such as -12.5 (pg numeric and bigint arrive as text).
+const CSV_FORMULA = /^[=+\-@\t\r]/;
+const CSV_NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+function csvSafe(t) { return CSV_FORMULA.test(t) && !CSV_NUMBER.test(t) ? "'" + t : t; }
+function sqlCsv(r, guard = true) {
+  const esc = (v) => { let t = cellText(v); if (t === null) return ''; if (guard && typeof v === 'string') t = csvSafe(t); return /[",\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
   return '\ufeff' + [r.columns.map((c) => esc(c.name)), ...r.rows.map((row) => row.map(esc))].map((x) => x.join(',')).join('\r\n') + '\r\n';
 }
 function csvDefaultPath() {
@@ -327,7 +332,7 @@ async function sqlSaveCsv() {
   if (!p.startsWith('/') || !/\.(csv|txt)$/i.test(p)) { k.err = '/로 시작하고 .csv(또는 .txt)로 끝나는 경로를 쓰세요'; renderSheet(); return; }
   k.busy = true; k.err = null; renderSheet();
   try {
-    await api('POST', '/api/fs/upload?' + q({ path: p }), new Blob([sqlCsv(r)], { type: 'text/csv' }));
+    await api('POST', '/api/fs/upload?' + q({ path: p }), new Blob([sqlCsv(r, k.guard !== false)], { type: 'text/csv' }));
     k.saved = p;
   } catch (e) { k.err = e.status === 409 ? '같은 이름의 파일이 있습니다. 이름을 바꾸세요.' : e.message; }
   k.busy = false;
@@ -349,6 +354,8 @@ function dbCsvSheet() {
   const cut = r.rows.some((row) => row.some((v) => typeof v === 'string' && v.length > 4096 && v.endsWith('…')));
   out.push(h('div', { class: 'sheet-label' }, '저장할 경로'), inp,
     h('div', { class: 'sheet-note' }, `받은 ${r.rowCount}행만 저장합니다${r.more ? ' (더 있음: "더 받기"로 최대 5000행까지 받은 뒤 저장하세요)' : ''}.${cut ? ' 4KB가 넘는 값은 잘려 있습니다.' : ''} BLOB은 크기만 들어갑니다.`),
+    h('label', { class: 'db-check' }, (() => { const cb = h('input', { type: 'checkbox' }); cb.checked = k.guard !== false; cb.addEventListener('change', () => { k.guard = cb.checked; }); return cb; })(),
+      ' 수식처럼 보이는 칸(=, +, -, @로 시작) 앞에 \' 붙이기 (엑셀에서 실행되지 않게)'),
     k.err ? h('div', { class: 'sheet-note err' }, k.err) : null,
     h('div', { class: 'dbg-actions' }, h('button', { class: 'btn small', onclick: closeSheet }, '취소'),
       h('button', { class: 'btn small primary', disabled: k.busy, onclick: sqlSaveCsv }, k.busy ? '저장 중…' : '저장')));
