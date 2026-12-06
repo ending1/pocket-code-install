@@ -214,7 +214,7 @@ document.addEventListener('keydown', (e) => {
   // Code navigation (keyboard, e.g. DeX): F12 definition, Shift+F12 uses, Ctrl+Shift+O symbols, Ctrl+Shift+H replace.
   if (viewerShown()) {
     const t = activeTab();
-    if (t && t.ed && t.ed.jumpTo) {
+    if (t && t.kind === 'text' && t.ed && t.ed.jumpTo) {
       if (e.key === 'F12') { e.preventDefault(); if (e.shiftKey) findUses(t); else goToDefinition(t); return; }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'o') { e.preventDefault(); outlineFilter = ''; openSheet('outline', $('#btn-outline')); return; }
     }

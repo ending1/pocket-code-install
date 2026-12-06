@@ -41,6 +41,7 @@ const VIDEO = /\.(mp4|webm|m4v|mov|3gp)$/i;
 const AUDIO = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac)$/i;
 // Formats the viewer cannot show: go straight to "open in another app".
 const OTHER_APP = /\.(pdf|docx?|xlsx?|pptx?|hwpx?|odt|ods|odp|rtf|zip|7z|rar|tar|gz|tgz|apk|jar|war|ear|class|exe|dll|so|mkv|avi)$/i;
+const DOC_TEXT = /\.hwpx?$/i; // the bridge reads their text (lib/doctext.js)
 const MAX_MEDIA_BYTES = 80 * 1024 * 1024; // media and images are loaded whole into memory
 const MAX_DOWNLOAD_BYTES = 300 * 1024 * 1024;
 
@@ -66,23 +67,33 @@ async function openExternal(p) {
 window.pocketOnOpened = (r) => { if (r && !r.ok) toast('열지 못했습니다: ' + (r.error || '')); };
 
 // A file an add-on module can convert: convert, then hand the copy to the phone's apps.
+const extOutputs = new Set(); // converted copies: opened as they are, never offered for conversion again
 function extNote(m, p, plain) {
   const box = h('div', { class: 'note open-note' });
   const draw = (...kids) => box.replaceChildren(...kids.filter(Boolean));
-  const go = async (btn) => {
+  let done = null; // one conversion per note (a promise: two quick taps share it)
+  const go = async (btn, asText) => {
+    const was = btn.textContent;
     btn.disabled = true; btn.textContent = '변환 중…';
     try {
-      const r = await api('POST', '/api/ext/convert', { path: p });
+      if (!done) { done = api('POST', '/api/ext/convert', { path: p }); done.catch(() => { done = null; }); }
+      const r = await done;
+      extOutputs.add(r.path);
+      const readable = DOC_TEXT.test(r.path);
+      if (asText && readable) { btn.disabled = false; btn.textContent = was; openFile(r.path, r.bytes); return; }
+      if (asText) toast('변환한 파일은 글자로 볼 수 없는 형식이라 앱으로 엽니다');
       draw(h('div', null, `${r.label || '변환한 파일'} (${fmtSize(r.bytes)})`),
         r.steps && r.steps.length ? h('div', { class: 'sub' }, r.steps.join(' → ')) : null,
         h('div', { class: 'sub mono' }, r.path),
         h('button', { class: 'btn primary', onclick: () => openExternal(r.path) }, NATIVE ? '휴대폰 앱으로 열기' : '내려받기'),
+        readable ? h('button', { class: 'btn', onclick: () => openFile(r.path, r.bytes) }, '글자로 보기') : null,
         h('button', { class: 'btn', onclick: () => { openFiles(true); openDir(r.path.replace(/\/[^/]*$/, '')); } }, '폴더 보기'));
       openExternal(r.path);
-    } catch (e) { btn.disabled = false; btn.textContent = '다시 변환'; toast(e.message); }
+    } catch (e) { btn.disabled = false; btn.textContent = was; toast(e.message); }
   };
   const btn = h('button', { class: 'btn primary', onclick: () => go(btn) }, '변환해서 열기');
-  draw(h('div', null, `${m.label} (${fmtSize(m.size)})`), h('div', { class: 'sub' }, `추가 모듈 "${m.module}"로 열 수 있습니다. 변환한 사본은 받은 파일 폴더의 converted에 7일 동안 둡니다.`), btn,
+  const txt = h('button', { class: 'btn', onclick: () => go(txt, true) }, '글자로 보기');
+  draw(h('div', null, `${m.label} (${fmtSize(m.size)})`), h('div', { class: 'sub' }, `추가 모듈 "${m.module}"로 열 수 있습니다. 변환한 사본은 받은 파일 폴더의 converted에 7일 동안 둡니다.`), btn, txt,
     h('button', { class: 'btn', onclick: () => openExternal(p) }, NATIVE ? '원본을 다른 앱으로' : '원본 내려받기'),
     plain ? h('button', { class: 'btn', onclick: plain }, '그냥 열기') : null);
   return box;

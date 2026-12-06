@@ -159,7 +159,7 @@ function lspStatusText() {
   const off = lspStatus.languages.filter((l) => !l.installed).map((l) => l.name);
   return (on.length ? on.join(' · ') : '설치된 언어 서버 없음') + (off.length ? ` · 없음: ${off.join(', ')} (왼쪽 메뉴 > 개발 도구 관리에서 설치)` : '');
 }
-const FILE_KINDS = new Set(['loading', 'text', 'media', 'other', 'error']); // tabs that show one file
+const FILE_KINDS = new Set(['loading', 'text', 'doc', 'media', 'other', 'error']); // tabs that show one file
 const tabFor = (p) => state.tabs.find((t) => FILE_KINDS.has(t.kind) && (t.path === p || t.asked === p));
 const activeTab = () => state.tabs.find((t) => t.id === state.activeTab) || null;
 const viewerShown = () => !$('#viewer').classList.contains('hidden');
@@ -291,11 +291,12 @@ async function loadTab(t, size) {
   const sizeText = size != null ? ` (${fmtSize(size)})` : '';
   try {
     // An add-on module that knows this file (formats that do not ship with the bridge).
-    if (state.info && state.info.ext && !t.skipExt) {
+    if (state.info && state.info.ext && !t.skipExt && !extOutputs.has(p)) {
       const d = await api('POST', '/api/ext/detect', { path: p }).catch(() => null);
       if (stale()) return;
       if (d && d.match) { t.kind = 'other'; show(extNote(d.match, p, () => { t.skipExt = true; loadTab(t, size); })); return; }
     }
+    if (DOC_TEXT.test(p)) { await showDocText(t, p, sizeText, show, stale); return; }
     if (OTHER_APP.test(p)) { t.kind = 'other'; show(otherAppNote('여기서는 볼 수 없는 형식입니다' + sizeText, p)); return; }
     const media = IMG.test(p) ? 'img' : VIDEO.test(p) ? 'video' : AUDIO.test(p) ? 'audio' : null;
     if (media) {
@@ -343,6 +344,33 @@ async function loadTab(t, size) {
       : h('div', { class: 'note' }, '읽기 실패: ' + e.message));
     renderBar();
   }
+}
+
+// Hangul documents: the bridge pulls out the text; shown read only (search works), the phone's app for the real look.
+async function showDocText(t, p, sizeText, show, stale) {
+  if (t.ed) { t.ed.destroy(); t.ed = null; }
+  let d;
+  try { d = await api('GET', '/api/fs/doctext?' + q({ path: p })); } catch (e) {
+    if (stale()) return;
+    t.kind = 'other'; setNote(t, null);
+    show(otherAppNote(`${e.message}${sizeText}`, p));
+    return;
+  }
+  if (stale()) return;
+  let CM = null;
+  try { CM = await loadCM(); } catch { /* the plain view */ }
+  if (stale()) return;
+  t.kind = 'doc'; t.path = d.path;
+  const host = h('div', { class: 'ed-host' });
+  show(host);
+  const text = d.text || '(글자가 없는 문서입니다)';
+  t.ed = (CM ? CM.createEditor : plainEditor)({ parent: host, doc: text, path: 'document.txt', readOnly: true, wrap: true, complete: false });
+  const actions = [];
+  if (t.ed.toggleSearch) actions.push(['찾기', () => t.ed.toggleSearch()]);
+  actions.push(['입력창에 넣기', () => { insertText('\n' + text.slice(0, 20000) + '\n'); toast(text.length > 20000 ? '앞부분 2만 자를 입력창에 넣었습니다' : '글자를 입력창에 넣었습니다'); }]);
+  actions.push([NATIVE ? '앱으로 열기' : '내려받기', () => openExternal(p), true]);
+  setNote(t, { kind: 'info', text: `${d.format} 글자만 보기 · 서식·그림 없음, 표 칸은 |${d.truncated ? ' · 앞부분만' : ''}`, actions });
+  if (t.id === state.activeTab) renderTabs();
 }
 
 function onEdited(t) {

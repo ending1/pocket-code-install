@@ -37,9 +37,10 @@ const Terminals = require('./lib/terminals');
 const Debug = require('./lib/debug');
 const Sql = require('./lib/sql');
 const Ext = require('./lib/ext');
+const DocText = require('./lib/doctext');
 const Update = require('./lib/update');
 
-const VERSION = '0.24.0';
+const VERSION = '0.25.0';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
 
@@ -872,6 +873,7 @@ async function handle(req, res) {
       case 'GET list': return sendJson(res, 200, await Files.fsList(p || CONFIG.defaultCwd));
       case 'GET read': return Files.fsRead(res, p, url.searchParams.get('raw') === '1');
       case 'GET stat': return sendJson(res, 200, await Files.fsStat(p));
+      case 'GET doctext': return sendJson(res, 200, await DocText.docText(p));
       case 'PUT write': return sendJson(res, 200, await Files.fsWrite(await readJson(req)));
       case 'POST upload': return sendJson(res, 201, await Files.fsUpload(req, p, url.searchParams.get('overwrite') === '1'));
       case 'POST mkdir': return sendJson(res, 201, await Files.fsMkdir((await readJson(req)).path));
