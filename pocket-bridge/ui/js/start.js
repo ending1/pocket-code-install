@@ -273,6 +273,14 @@ $('#btn-outline').onclick = (e) => { const t = activeTab(); if (t && t.ed) { if 
 $('#btn-more').onclick = (e) => { const t = activeTab(); if (t && t.ed) openSheet('edmore', e.currentTarget); };
 $('#btn-replace').onclick = () => openReplace({ dir: state.filesPath, q: $('#search-q').value.trim() });
 $('#btn-diff').onclick = () => toggleDiff(activeTab());
+$('#btn-sqlrun').onclick = () => {
+  const t = activeTab(); if (!t || !t.ed) return;
+  const v = t.ed.view;
+  const sel = v ? v.state.selection.main : null;
+  const what = sel && sel.from !== sel.to ? { sql: v.state.sliceDoc(sel.from, sel.to) } : { sql: t.ed.getText(), ...(sel ? { cursor: sel.head } : {}) };
+  if (!what.sql.trim()) { toast('실행할 SQL이 없습니다'); return; }
+  sqlFromFile(t.path, what);
+};
 $('#btn-tabs').onclick = () => { if (!state.tabs.length) return; showViewer(); activateTab(activeTab() || state.tabs[state.tabs.length - 1]); };
 
 renderChips();

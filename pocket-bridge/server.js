@@ -38,7 +38,7 @@ const Debug = require('./lib/debug');
 const Sql = require('./lib/sql');
 const Update = require('./lib/update');
 
-const VERSION = '0.22.0';
+const VERSION = '0.23.0';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
 

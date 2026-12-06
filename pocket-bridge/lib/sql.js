@@ -459,6 +459,11 @@ function pgAdapter(spec) {
       const r = await client.query('SELECT column_name, data_type, character_maximum_length, is_nullable, column_default FROM information_schema.columns WHERE table_name = $1 AND table_schema = COALESCE($2, current_schema()) ORDER BY ordinal_position', [t, schema || null]);
       return r.rows.map((x) => ({ name: x.column_name, type: x.data_type, size: x.character_maximum_length, nullable: x.is_nullable === 'YES', default: x.column_default }));
     },
+    async indexes(t, schema) {
+      const r = await client.query("SELECT c.relname AS name, i.indisunique AS uniq, i.indisprimary AS pk, pg_get_indexdef(i.indexrelid) AS def FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_class tb ON tb.oid = i.indrelid JOIN pg_namespace n ON n.oid = tb.relnamespace WHERE tb.relname = $1 AND n.nspname = COALESCE($2, current_schema()) ORDER BY i.indisprimary DESC, c.relname", [t, schema || null]);
+      // "CREATE INDEX x ON t USING btree (a, b) WHERE ...": the part after USING
+      return r.rows.map((x) => ({ name: x.name, unique: x.uniq, primary: x.pk, columns: (/ USING \w+ (.*)$/.exec(x.def) || [, x.def])[1] }));
+    },
     close: () => client && client.end().catch(() => {}),
   };
 }
@@ -518,6 +523,10 @@ function mysqlAdapter(spec) {
     async columns(t) {
       const r = await q(conn, 'SELECT column_name, column_type, is_nullable, column_default FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position', [t]);
       return r.map((x) => ({ name: x.column_name || x.COLUMN_NAME, type: x.column_type || x.COLUMN_TYPE, nullable: (x.is_nullable || x.IS_NULLABLE) === 'YES', default: x.column_default ?? x.COLUMN_DEFAULT }));
+    },
+    async indexes(t) {
+      const r = await q(conn, "SELECT index_name AS n, MIN(non_unique) AS nu, GROUP_CONCAT(COALESCE(column_name, '(식)') ORDER BY seq_in_index SEPARATOR ', ') AS c FROM information_schema.statistics WHERE table_schema = DATABASE() AND table_name = ? GROUP BY index_name ORDER BY index_name = 'PRIMARY' DESC, index_name", [t]);
+      return r.map((x) => ({ name: x.n, unique: Number(x.nu) === 0, primary: x.n === 'PRIMARY', columns: '(' + (x.c || '') + ')' }));
     },
     // end() never calls back on a connection that failed or dropped: then destroy.
     close: () => conn && new Promise((res) => {
@@ -581,6 +590,10 @@ function oracleAdapter(spec) {
     async columns(t) {
       const r = await conn.execute('SELECT column_name, data_type, data_length, nullable, data_default FROM user_tab_columns WHERE table_name = :t ORDER BY column_id', [t], { outFormat: ora.OUT_FORMAT_ARRAY });
       return r.rows.map(([name, type, size, nullable, def]) => ({ name, type, size, nullable: nullable === 'Y', default: def == null ? null : String(def).trim() }));
+    },
+    async indexes(t) {
+      const r = await conn.execute("SELECT i.index_name, i.uniqueness, (SELECT COUNT(*) FROM user_constraints k WHERE k.constraint_type = 'P' AND k.index_name = i.index_name AND k.table_name = i.table_name), LISTAGG(c.column_name, ', ') WITHIN GROUP (ORDER BY c.column_position) FROM user_indexes i JOIN user_ind_columns c ON c.index_name = i.index_name WHERE i.table_name = :t GROUP BY i.index_name, i.uniqueness, i.table_name ORDER BY 3 DESC, 1", [t], { outFormat: ora.OUT_FORMAT_ARRAY });
+      return r.rows.map(([name, uq, pk, cols]) => ({ name, unique: uq === 'UNIQUE', primary: Number(pk) > 0, columns: '(' + cols + ')' }));
     },
     close: () => conn && conn.close().catch(() => {}),
   };
@@ -693,6 +706,16 @@ function sqliteAdapter(spec) {
     async columns(t) {
       const r = await call({ sql: `PRAGMA table_info("${String(t).replace(/"/g, '""')}")`, read: true, max: 2000 });
       return r.rows.map(([, name, type, notnull, def]) => ({ name, type, nullable: !notnull, default: def }));
+    },
+    async indexes(t) {
+      const qid = (x) => '"' + String(x).replace(/"/g, '""') + '"';
+      const list = await call({ sql: `PRAGMA index_list(${qid(t)})`, read: true, max: 500 });
+      const out = [];
+      for (const [, name, uniq, origin] of list.rows) {
+        const cols = await call({ sql: `PRAGMA index_info(${qid(name)})`, read: true, max: 200 });
+        out.push({ name, unique: Boolean(uniq), primary: origin === 'pk', columns: '(' + cols.rows.map((x) => x[2] ?? '(식)').join(', ') + ')' });
+      }
+      return out.sort((a, b) => b.primary - a.primary || String(a.name).localeCompare(String(b.name)));
     },
     close: () => { if (p && p.exitCode == null) p.kill('SIGKILL'); },
   };
@@ -821,6 +844,8 @@ function jdbcAdapter(spec) {
     ddlCommits: isOracle || /^jdbc:(oracle|tibero|mysql|mariadb):/i.test(url),
     tables: async () => answer(await call({ op: 'tables' })).tables,
     columns: async (t) => answer(await call({ op: 'columns', table: t })).columns,
+    indexes: async (t) => answer(await call({ op: 'indexes', table: t })).indexes.sort((x, y) => y.primary - x.primary),
+    indexesRisky: !isOracle && !/^jdbc:(oracle|tibero):/i.test(url), // others use the driver's getIndexInfo
     close: async () => {
       opened = false;
       if (!proc || proc.exitCode != null) return;
@@ -888,7 +913,7 @@ class Conn {
     const at = Number.isInteger(b.cursor) ? { from: c.from, to: c.to } : {};
     const max = Math.min(Math.max(Number(b.maxRows) || ROWS_DEFAULT, 1), ROWS_MAX);
     if (c.write) {
-      if (this.spec.readOnly) throw new HttpError(403, `읽기 전용 접속입니다. ${c.first || '이 문장'}은(는) 실행하지 않습니다 (조회 문장만). 쓰려면 접속 설정에서 읽기 전용을 끄세요.`, { readOnly: true });
+      if (this.spec.readOnly) throw new HttpError(403, `읽기 전용 접속입니다. ${c.first || '이 문장'}은(는) 실행하지 않습니다 (조회 문장만). 쓰려면 접속 설정에서 읽기 전용을 끄세요.`, { readOnly: true, ...at });
       return this.askConfirm(c, max, at);
     }
     try {
@@ -897,6 +922,7 @@ class Conn {
       // Looked like a read, but the database refused it in the read-only transaction
       // (a function that writes, a sequence): on a writable connection, ask as for a write.
       if (!this.spec.readOnly && e instanceof HttpError && readOnlyRefusal(e, scanKind(this.spec))) return this.askConfirm(c, max, at, true);
+      if (e instanceof HttpError && at.from != null) e.extra = { ...(e.extra || {}), ...at }; // which statement failed
       throw e;
     }
   }
@@ -1144,7 +1170,20 @@ async function handle(method, parts, b) {
   if (method === 'GET' && op === 'schema') {
     return c.lock(async () => {
       try {
-        if (b.table) return { table: String(b.table), columns: await c.a.columns(String(b.table), b.schema ? String(b.schema) : null) };
+        if (b.table) {
+          const t = String(b.table); const sch = b.schema ? String(b.schema) : null;
+          const columns = await c.a.columns(t, sch);
+          let indexes = null;
+          if (c.a.indexes && !(c.inTx && c.a.indexesRisky)) {
+            const sp = c.inTx && c.a.savepoint;
+            try {
+              if (sp) await c.a.savepoint();
+              indexes = await c.a.indexes(t, sch);
+              if (sp) await c.a.releaseSavepoint().catch(() => {});
+            } catch { if (sp) await c.a.undoSavepoint().catch(() => {}); indexes = null; }
+          }
+          return { table: t, columns, indexes };
+        }
         return { tables: await c.a.tables() };
       } catch (e) { throw dbError(e, c); }
     });

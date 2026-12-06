@@ -76,6 +76,7 @@ public final class Helper {
       else if ("releaseSavepoint".equals(op)) { if (savepoint != null) try { conn.releaseSavepoint(savepoint); } catch (SQLFeatureNotSupportedException e) { /* kept until the end */ } savepoint = null; }
       else if ("tables".equals(op)) tables(r);
       else if ("columns".equals(op)) columns(str(req.get("table")), r);
+      else if ("indexes".equals(op)) indexes(str(req.get("table")), r);
       else throw new IllegalArgumentException("unknown op " + op);
       return r;
     } catch (SQLException e) {
@@ -262,6 +263,69 @@ public final class Helper {
       }
     }
     r.put("columns", out);
+  }
+
+  // approximate=true: with false, Oracle's driver runs ANALYZE TABLE (a write).
+  static void indexes(String table, Map<String, Object> r) throws SQLException {
+    if (oracle || tibero) { dictIndexes(table, r); return; }
+    DatabaseMetaData md = conn.getMetaData();
+    String schema = oracle ? md.getUserName() : null;
+    String pkName = null;
+    try (ResultSet rs = md.getPrimaryKeys(null, schema, table)) { while (rs.next()) pkName = rs.getString("PK_NAME"); } catch (SQLException e) { /* not offered */ }
+    Map<String, Map<String, Object>> byName = new LinkedHashMap<>();
+    try (ResultSet rs = md.getIndexInfo(null, schema, table, false, true)) {
+      while (rs.next() && byName.size() < 500) {
+        if (rs.getShort("TYPE") == DatabaseMetaData.tableIndexStatistic) continue;
+        String name = rs.getString("INDEX_NAME");
+        if (name == null) continue;
+        Map<String, Object> x = byName.get(name);
+        if (x == null) {
+          x = new LinkedHashMap<>();
+          x.put("name", name); x.put("unique", !rs.getBoolean("NON_UNIQUE")); x.put("primary", name.equals(pkName)); x.put("cols", new ArrayList<String>());
+          byName.put(name, x);
+        }
+        String col = rs.getString("COLUMN_NAME");
+        @SuppressWarnings("unchecked") List<String> cols = (List<String>) x.get("cols");
+        cols.add(col == null ? "(식)" : col);
+      }
+    }
+    List<Object> out = new ArrayList<>();
+    for (Map<String, Object> x : byName.values()) {
+      @SuppressWarnings("unchecked") List<String> cols = (List<String>) x.remove("cols");
+      StringBuilder b = new StringBuilder("(");
+      for (int i = 0; i < cols.size(); i++) { if (i > 0) b.append(", "); b.append(cols.get(i)); }
+      x.put("columns", b.append(')').toString());
+      out.add(x);
+    }
+    r.put("indexes", out);
+  }
+
+  // Oracle, Tibero: the user's own dictionary views (getIndexInfo of old drivers may ANALYZE).
+  static void dictIndexes(String table, Map<String, Object> r) throws SQLException {
+    String q = "SELECT i.index_name, i.uniqueness, c.column_name, "
+      + "(SELECT COUNT(*) FROM user_constraints k WHERE k.constraint_type = 'P' AND k.index_name = i.index_name AND k.table_name = i.table_name) "
+      + "FROM user_indexes i JOIN user_ind_columns c ON c.index_name = i.index_name WHERE i.table_name = ? ORDER BY i.index_name, c.column_position";
+    Map<String, Map<String, Object>> byName = new LinkedHashMap<>();
+    Map<String, StringBuilder> cols = new HashMap<>();
+    try (PreparedStatement ps = conn.prepareStatement(q)) {
+      ps.setString(1, table);
+      try (ResultSet rs = ps.executeQuery()) {
+        while (rs.next() && byName.size() < 500) {
+          String name = rs.getString(1);
+          if (!byName.containsKey(name)) {
+            Map<String, Object> x = new LinkedHashMap<>();
+            x.put("name", name); x.put("unique", "UNIQUE".equals(rs.getString(2))); x.put("primary", rs.getInt(4) > 0);
+            byName.put(name, x); cols.put(name, new StringBuilder());
+          }
+          StringBuilder b = cols.get(name);
+          if (b.length() > 0) b.append(", ");
+          b.append(rs.getString(3));
+        }
+      }
+    }
+    List<Object> out = new ArrayList<>();
+    for (Map.Entry<String, Map<String, Object>> e : byName.entrySet()) { e.getValue().put("columns", "(" + cols.get(e.getKey()) + ")"); out.add(e.getValue()); }
+    r.put("indexes", out);
   }
 
   // ---- small helpers

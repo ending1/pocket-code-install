@@ -9,7 +9,9 @@
 // commit or rollback (rolled back after 5 minutes). This file draws it:
 //   #db-view   the editor (CodeMirror, SQL) above the result table, covering the app
 //   sheets     dbconns (pick / open), dbedit (add / change), dbpw (password),
-//              dbconfirm (a write), dbtables (tables and columns), dbcell (one value)
+//              dbconfirm (a write), dbtables (tables, columns, indexes), dbcell (one value), dbcsv (save)
+// Ways in: the menu, a ```sql block in an answer (put in the editor, not run) and the
+// editor's "▶ SQL" on a .sql file (runs the selection or the statement at the cursor).
 
 const KIND_NAME = { postgres: 'PostgreSQL', mysql: 'MySQL / MariaDB', oracle: 'Oracle', sqlite: 'SQLite', jdbc: 'JDBC (기타)' };
 const DRIVER_FOR = { postgres: 'pg', mysql: 'mysql2', oracle: 'oracledb' };
@@ -39,7 +41,8 @@ async function openDbView() {
 }
 function closeDbView() {
   sqlSaveText();
-  if (/^db(conns|edit|pw|confirm|tables|cell)$/.test(sheetKind || '')) closeSheet();
+  sq.pendingRun = null;
+  if (/^db(conns|edit|pw|confirm|tables|cell|csv)$/.test(sheetKind || '')) closeSheet();
   $('#db-view').classList.add('hidden');
   const ae = document.activeElement; if (ae && $('#db-view').contains(ae)) ae.blur();
 }
@@ -158,6 +161,7 @@ async function sqlOpen(c, password) {
     await sqlRefresh();
     if (sheetKind === 'dbpw' || sheetKind === 'dbconns') closeSheet();
     toast(`${c.name}에 접속했습니다`);
+    sqlRunPending();
     return true;
   } catch (e) {
     const b = e.body || {};
@@ -171,31 +175,60 @@ async function sqlOpen(c, password) {
 async function sqlSelect(id) {
   sqlSaveText();
   sq.cur = id; store('pocketSqlCur', id);
-  sq.result = null; sq.error = null; setTx(false);
+  sq.result = null; sq.error = null; sq.ran = null; setTx(false);
   if (sq.ed) sq.ed.setText(load(sqlTextKey(id)) || '');
+  if (sq.carry) { sqlInsertText(sq.carry); sq.carry = null; } // brought from an answer before a connection was picked
   renderDbHead(); renderResult();
   const c = curConn();
   if (c && !c.open) await sqlOpen(c);
-  else if (c && c.open) { closeSheet(); if (c.open.inTx) setTx(true, c.open.txLeftMs); }
+  else if (c && c.open) { closeSheet(); if (c.open.inTx) setTx(true, c.open.txLeftMs); sqlRunPending(); }
+}
+function sqlRunPending() {
+  const c = curConn(); const w = sq.pendingRun;
+  if (!w || !c || !c.open || sq.running) return;
+  sq.pendingRun = null;
+  // Meant for another connection, or waited too long (a password sheet left open): drop it.
+  if ((w.connId && w.connId !== c.id) || Date.now() - w.at > 60000) return;
+  sqlRun(false, w);
+}
+// An answer's ```sql block: into the editor, selected, for the user to run.
+async function sqlFromChat(code) {
+  await openDbView();
+  await sqlEditor();
+  sqlInsertText(code);
+  if (!sq.cur) sq.carry = code;
+  toast('쿼리 편집기에 넣었습니다. 확인하고 ▶ 실행을 누르세요');
+}
+// A .sql file in the editor: run there (what = { sql, cursor? | offset? }).
+async function sqlFromFile(file, what) {
+  sq.pendingRun = { ...what, file, connId: sq.cur || null, at: Date.now() };
+  await openDbView();
+  const c = curConn();
+  if (!c) toast('접속을 고르면 실행합니다');
+  else if (c.open) sqlRunPending();
 }
 
-async function sqlRun(more) {
+async function sqlRun(more, given) {
   const c = curConn();
   if (!c) { openSheet('dbconns'); return; }
+  if (!more && !given) sq.pendingRun = null; // the user's own run replaces a waiting one
   if (!c.open && !(await sqlOpen(c))) return;
   await sqlEditor();
-  const what = more ? sq.last : sqlToRun();
+  const what = more ? sq.last : given || sqlToRun();
   if (!what || !what.sql.trim()) { toast('실행할 SQL을 쓰세요'); return; }
   sq.last = what;
+  sq.ran = what.file ? { file: what.file, text: what.cursor != null ? '' : what.sql.trim() } : null;
   const maxRows = more ? Math.min((sq.result?.rowCount || 500) * 2, 5000) : undefined;
   sq.running = true; sq.error = null; renderDbBar();
   try {
     const r = await api('POST', `/api/sql/${c.id}/query`, { sql: what.sql, cursor: what.cursor, maxRows });
-    if (r.from != null) sqlMark(r.from, r.to, what.offset);
+    if (what.file) { if (r.from != null && sq.ran) sq.ran.text = what.sql.slice(r.from, r.to).trim(); }
+    else if (r.from != null) sqlMark(r.from, r.to, what.offset);
     if (r.needsConfirm) { sq.confirm = { ...r, conn: c }; openSheet('dbconfirm'); return; }
     sq.result = r; setTx(r.inTx, r.txLeftMs);
   } catch (e) {
     sq.error = { message: e.message, code: e.body?.code, readOnly: e.body?.readOnly };
+    if (what.file && sq.ran && e.body && e.body.from != null) sq.ran.text = what.sql.slice(e.body.from, e.body.to).trim();
     if (e.body && e.body.closed) sqlRefresh();
   } finally {
     sq.running = false; renderDbBar(); renderResult();
@@ -219,7 +252,7 @@ async function sqlEnd(how) {
   const c = curConn(); if (!c) return;
   try {
     await api('POST', `/api/sql/${c.id}/${how}`);
-    setTx(false); toast(how === 'commit' ? '커밋했습니다' : '롤백했습니다');
+    setTx(false); sq.ran = null; toast(how === 'commit' ? '커밋했습니다' : '롤백했습니다');
     sq.result = { note: how === 'commit' ? '커밋했습니다.' : '롤백했습니다. 바꾼 내용은 반영되지 않았습니다.' }; sq.error = null; renderResult();
   } catch (e) { toast(e.message); }
 }
@@ -233,6 +266,10 @@ function cellText(v) {
 }
 function renderResult() {
   const box = $('#db-result'); box.replaceChildren();
+  if (sq.ran && sq.ran.text && (sq.result || sq.error)) {
+    const t = sq.ran.text.replace(/^(\s*--[^\n]*\n)+/, '').trim() || sq.ran.text; // leading comment lines are noise here
+    box.append(h('div', { class: 'db-ran', title: sq.ran.file }, h('span', { class: 'muted' }, baseName(sq.ran.file) + ': '), t.length > 300 ? t.slice(0, 300) + '…' : t));
+  }
   if (sq.error) {
     box.append(h('div', { class: 'db-err' }, sq.error.code ? h('b', null, sq.error.code + ' ') : null, sq.error.message));
     if (sq.error.readOnly) box.append(h('div', { class: 'db-note' }, '읽기 전용 접속입니다. 쓰려면 접속 편집에서 "읽기 전용"을 끄세요. 운영 DB에는 조회 전용 계정을 쓰는 것이 가장 안전합니다.'));
@@ -261,7 +298,8 @@ function renderResult() {
   table.append(tb);
   box.append(h('div', { class: 'db-info' }, `${r.rowCount}행${r.more ? ' (더 있음)' : ''} · ${r.ms}ms`,
     r.more && r.rowCount < 5000 ? h('button', { class: 'btn small', onclick: () => sqlRun(true) }, '더 받기') : null,
-    h('button', { class: 'btn small', onclick: sqlCopyTsv, title: '탭으로 나눈 글로 복사 (스프레드시트에 붙여넣기)' }, '복사')),
+    h('button', { class: 'btn small', onclick: sqlCopyTsv, title: '탭으로 나눈 글로 복사 (스프레드시트에 붙여넣기)' }, '복사'),
+    h('button', { class: 'btn small', onclick: () => { sq.csv = { path: csvDefaultPath() }; openSheet('dbcsv'); }, title: '받은 행을 CSV 파일로 저장' }, 'CSV')),
   h('div', { class: 'db-scroll' }, table));
 }
 function sqlCopyTsv() {
@@ -269,6 +307,52 @@ function sqlCopyTsv() {
   const esc = (v) => { const t = cellText(v); return t === null ? '' : t.replace(/[\t\n\r]/g, ' '); };
   const text = [r.columns.map((c) => c.name).join('\t'), ...r.rows.map((row) => row.map(esc).join('\t'))].join('\n');
   copyText(text).then(() => toast(`${r.rowCount}행을 복사했습니다`), () => toast('복사하지 못했습니다'));
+}
+// CSV of the rows shown (what "더 받기" fetched), UTF-8 with a BOM so spreadsheet apps read Korean.
+function sqlCsv(r) {
+  const esc = (v) => { const t = cellText(v); if (t === null) return ''; return /[",\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
+  return '\ufeff' + [r.columns.map((c) => esc(c.name)), ...r.rows.map((row) => row.map(esc))].map((x) => x.join(',')).join('\r\n') + '\r\n';
+}
+function csvDefaultPath() {
+  const d = new Date();
+  const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+  const roots = (state.info && state.info.roots) || [];
+  const dir = roots.includes('/sdcard') ? '/sdcard/Download' : ((state.info && state.info.inbox) || '/root/pocket-inbox');
+  return `${dir}/sql-${stamp}.csv`;
+}
+async function sqlSaveCsv() {
+  const r = sq.result; const k = sq.csv;
+  if (!r || !r.columns || !k) return;
+  const p = k.path.trim();
+  if (!p.startsWith('/') || !/\.(csv|txt)$/i.test(p)) { k.err = '/로 시작하고 .csv(또는 .txt)로 끝나는 경로를 쓰세요'; renderSheet(); return; }
+  k.busy = true; k.err = null; renderSheet();
+  try {
+    await api('POST', '/api/fs/upload?' + q({ path: p }), new Blob([sqlCsv(r)], { type: 'text/csv' }));
+    k.saved = p;
+  } catch (e) { k.err = e.status === 409 ? '같은 이름의 파일이 있습니다. 이름을 바꾸세요.' : e.message; }
+  k.busy = false;
+  if (sheetKind === 'dbcsv') renderSheet();
+}
+function dbCsvSheet() {
+  const r = sq.result; const k = sq.csv;
+  if (!r || !r.columns || !k) return [h('div', { class: 'sheet-note' }, '저장할 결과가 없습니다')];
+  const out = [h('div', { class: 'sheet-title' }, 'CSV로 저장', h('span', { class: 'muted' }, `${r.rowCount}행`))];
+  if (k.saved) {
+    out.push(h('div', { class: 'sheet-note' }, '저장했습니다: ', h('span', { class: 'mono' }, k.saved)),
+      h('div', { class: 'dbg-actions' }, h('button', { class: 'btn small', onclick: closeSheet }, '닫기'),
+        h('button', { class: 'btn small primary', onclick: () => openExternal(k.saved) }, NATIVE ? '앱으로 열기' : '내려받기')));
+    return out;
+  }
+  const inp = h('input', { class: 'sheet-input mono', value: k.path, autocapitalize: 'off', spellcheck: 'false' });
+  inp.addEventListener('input', () => { k.path = inp.value; });
+  inp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') sqlSaveCsv(); });
+  const cut = r.rows.some((row) => row.some((v) => typeof v === 'string' && v.length > 4096 && v.endsWith('…')));
+  out.push(h('div', { class: 'sheet-label' }, '저장할 경로'), inp,
+    h('div', { class: 'sheet-note' }, `받은 ${r.rowCount}행만 저장합니다${r.more ? ' (더 있음: "더 받기"로 최대 5000행까지 받은 뒤 저장하세요)' : ''}.${cut ? ' 4KB가 넘는 값은 잘려 있습니다.' : ''} BLOB은 크기만 들어갑니다.`),
+    k.err ? h('div', { class: 'sheet-note err' }, k.err) : null,
+    h('div', { class: 'dbg-actions' }, h('button', { class: 'btn small', onclick: closeSheet }, '취소'),
+      h('button', { class: 'btn small primary', disabled: k.busy, onclick: sqlSaveCsv }, k.busy ? '저장 중…' : '저장')));
+  return out;
 }
 function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
@@ -286,7 +370,7 @@ async function sqlTables(table) {
     if (table) {
       sq.table = { ...table, columns: null }; renderSheet();
       const r = await api('GET', `/api/sql/${c.id}/schema?` + q({ table: table.name, ...(table.schema ? { schema: table.schema } : {}) }));
-      if (sq.table && sq.table.name === table.name) sq.table.columns = r.columns;
+      if (sq.table && sq.table.name === table.name) { sq.table.columns = r.columns; sq.table.indexes = r.indexes; }
     } else {
       sq.tables = null; sq.tablesFor = c.id; renderSheet();
       const r = await api('GET', `/api/sql/${c.id}/schema`);
@@ -298,7 +382,8 @@ async function sqlTables(table) {
 function tableText(t) {
   const c = curConn();
   return [`${KIND_NAME[c.kind] || c.kind} 테이블 ${t.schema ? t.schema + '.' : ''}${t.name}${t.type === 'VIEW' ? ' (뷰)' : ''}:`,
-    ...(t.columns || []).map((col) => `  ${col.name} ${col.type}${col.size ? '(' + col.size + ')' : ''}${col.nullable ? '' : ' NOT NULL'}${col.default != null && col.default !== '' ? ' DEFAULT ' + col.default : ''}`)].join('\n');
+    ...(t.columns || []).map((col) => `  ${col.name} ${col.type}${col.size ? '(' + col.size + ')' : ''}${col.nullable ? '' : ' NOT NULL'}${col.default != null && col.default !== '' ? ' DEFAULT ' + col.default : ''}`),
+    ...(t.indexes && t.indexes.length ? ['인덱스:', ...t.indexes.map((x) => `  ${x.name}${x.primary ? ' PRIMARY KEY' : x.unique ? ' UNIQUE' : ''} ${x.columns}`)] : [])].join('\n');
 }
 function dbTablesSheet() {
   const c = curConn();
@@ -309,6 +394,12 @@ function dbTablesSheet() {
     if (!t.columns) { out.push(h('div', { class: 'sheet-note' }, '읽는 중…')); return out; }
     out.push(h('div', { class: 'db-cols' }, ...t.columns.map((col) => h('div', { class: 'db-col' },
       h('span', { class: 'mono' }, col.name), h('span', { class: 'muted' }, `${col.type}${col.size ? '(' + col.size + ')' : ''}${col.nullable ? '' : ' · NOT NULL'}`)))));
+    out.push(h('div', { class: 'sheet-label' }, '인덱스'));
+    if (t.indexes == null) out.push(h('div', { class: 'sheet-note' }, '인덱스를 읽지 못했습니다'));
+    else if (!t.indexes.length) out.push(h('div', { class: 'sheet-note' }, '인덱스가 없습니다'));
+    else out.push(h('div', { class: 'db-cols' }, ...t.indexes.map((x) => h('div', { class: 'db-col' },
+      h('span', { class: 'mono' }, x.name, x.primary ? h('span', { class: 'db-badge on' }, 'PK') : x.unique ? h('span', { class: 'db-badge' }, 'UNIQUE') : null),
+      h('span', { class: 'muted mono' }, x.columns)))));
     const qname = (c.kind === 'mysql' ? (n) => '`' + n + '`' : (n) => (/^[A-Za-z_][\w$#]*$/.test(n) ? n : '"' + n.replace(/"/g, '""') + '"'));
     out.push(h('div', { class: 'dbg-actions' },
       h('button', { class: 'btn small', onclick: () => { const ins = `SELECT * FROM ${t.schema && c.kind === 'postgres' && t.schema !== 'public' ? qname(t.schema) + '.' : ''}${qname(t.name)}`; sqlInsertText(ins); closeSheet(); } }, '편집기에 SELECT'),
@@ -475,7 +566,7 @@ function dbConfirmSheet() {
   if (k.statementLength > k.statement.length) out.push(h('div', { class: 'sheet-note warn-text' }, `앞 ${k.statement.length.toLocaleString()}자만 보입니다. 실행되는 것은 전체 ${k.statementLength.toLocaleString()}자입니다.`));
   if (k.ddlCommits) out.push(h('div', { class: 'sheet-note warn-text' }, '이 DB에서 DDL은 바로 반영되고 롤백할 수 없습니다.'));
   else out.push(h('div', { class: 'sheet-note' }, '실행 뒤 커밋을 눌러야 반영됩니다. 5분 안에 커밋하지 않으면 롤백됩니다.'));
-  out.push(h('div', { class: 'dbg-actions' }, h('button', { class: 'btn small', onclick: () => { sq.confirm = null; closeSheet(); } }, '취소'), h('button', { class: 'btn small danger', onclick: sqlConfirm }, '실행')));
+  out.push(h('div', { class: 'dbg-actions' }, h('button', { class: 'btn small', onclick: () => { sq.confirm = null; sq.ran = null; closeSheet(); renderResult(); } }, '취소'), h('button', { class: 'btn small danger', onclick: sqlConfirm }, '실행')));
   return out;
 }
 

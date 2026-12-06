@@ -137,6 +137,7 @@ function renderSheet() {
   else if (sheetKind === 'dbconfirm') el.replaceChildren(...dbConfirmSheet().filter((x) => x != null && x !== false));
   else if (sheetKind === 'dbtables') el.replaceChildren(...dbTablesSheet().filter((x) => x != null && x !== false));
   else if (sheetKind === 'dbcell') el.replaceChildren(...dbCellSheet().filter((x) => x != null && x !== false));
+  else if (sheetKind === 'dbcsv') el.replaceChildren(...dbCsvSheet().filter((x) => x != null && x !== false));
 }
 
 let showMoreModels = false;

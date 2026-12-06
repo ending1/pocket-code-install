@@ -216,6 +216,7 @@ function renderBar() {
     $('#btn-diff').textContent = t.showingDiff ? '비교 닫기' : '비교';
     $('#btn-diff').classList.toggle('primary', Boolean(t.showingDiff));
   }
+  $('#btn-sqlrun').classList.toggle('hidden', !(text && /\.sql$/i.test(t.path)));
   const note = $('#ed-note');
   if (t && t.note) {
     note.className = 'ed-note ' + (t.note.kind || '');

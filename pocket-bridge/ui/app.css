@@ -566,6 +566,10 @@ body.wide #slash-pop { left: max(14px, calc((100% - 840px) / 2)); right: max(14p
 .db-table td { cursor: pointer; }
 .db-err { margin: 10px; padding: 10px 12px; border-radius: 10px; background: var(--del); color: #ffd6d6; font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .db-note { margin: 10px; color: var(--muted); font-size: 13px; }
+.db-ran { margin: 8px 8px 0; padding: 6px 8px; border-radius: 8px; background: var(--code); font: 12px/1.4 var(--mono, monospace); white-space: pre-wrap; word-break: break-all; max-height: 6em; overflow: auto; flex: none; }
+.code-wrap { margin: 6px 0; }
+.code-wrap pre { margin-bottom: 4px; }
+.code-acts { display: flex; justify-content: flex-end; }
 .db-stmt { margin: 4px 8px 8px; padding: 8px 10px; border-radius: 8px; background: var(--code); max-height: 40vh; overflow: auto; white-space: pre-wrap; word-break: break-all; }
 .db-check { display: flex; align-items: center; gap: 8px; padding: 8px 10px 2px; font-size: 14px; }
 .db-cols { padding: 0 6px 6px; }
