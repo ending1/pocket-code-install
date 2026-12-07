@@ -64,7 +64,7 @@ async function sqlEditor() {
         sq.ed = CM.createEditor({ parent: host, doc, path: 'query.sql', wrap: true, complete: true, onChange });
         // Ctrl+Enter runs (keyboards, DeX). Capture phase: CodeMirror's own Mod-Enter
         // (insert a blank line) would act first.
-        host.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); sqlRun(); } }, true);
+        host.addEventListener('keydown', (e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); if (e.shiftKey) sqlPlan(false); else sqlRun(); } }, true);
       } catch {
         sq.ed = plainEditor({ parent: host, doc, readOnly: false, onChange });
       }
@@ -112,6 +112,7 @@ function renderDbBar() {
   const c = curConn();
   const bar = $('#db-bar'); bar.replaceChildren();
   bar.append(h('button', { class: 'btn small primary', disabled: !c || sq.running, onclick: () => sqlRun(), title: '선택한 부분, 또는 커서가 있는 문장 (Ctrl+Enter)' }, sq.running ? '실행 중…' : '▶ 실행'));
+  if (!sq.running) bar.append(h('button', { class: 'btn small', disabled: !c, onclick: () => sqlPlan(false), title: '실행하지 않고 DB의 실행 계획만 봅니다 (Ctrl+Shift+Enter)' }, '계획'));
   if (sq.running) bar.append(h('button', { class: 'btn small', onclick: sqlCancel }, '취소'));
   if (c && c.open && sq.txDeadline) {
     const left = Math.max(0, sq.txDeadline - Date.now());
@@ -234,6 +235,85 @@ async function sqlRun(more, given) {
     sq.running = false; renderDbBar(); renderResult();
   }
 }
+// ---- execution plan (POST /api/sql/:id/explain): shown in the result area; "대화에 붙이기"
+// puts the statement, the plan and the tables it uses into the chat box for Claude.
+async function sqlPlan(analyze, again) {
+  if (sq.running) return;
+  const c = curConn();
+  if (!c) { openSheet('dbconns'); return; }
+  if (!c.open && !(await sqlOpen(c))) return;
+  await sqlEditor();
+  const what = again || sqlToRun();
+  if (!what || !what.sql.trim()) { toast('계획을 볼 SQL을 쓰세요'); return; }
+  sq.ran = null;
+  sq.running = true; sq.error = null; renderDbBar();
+  try {
+    const r = await api('POST', `/api/sql/${c.id}/explain`, { sql: what.sql, cursor: what.cursor, analyze: Boolean(analyze) });
+    if (r.from != null) sqlMark(r.from, r.to, what.offset);
+    sq.result = { plan: r, what, conn: c.id }; setTx(r.inTx, r.txLeftMs);
+  } catch (e) {
+    sq.error = { message: e.message, code: e.body?.code };
+    if (e.body && e.body.from != null) sqlMark(e.body.from, e.body.to, what.offset);
+    if (e.body && e.body.closed) sqlRefresh();
+  } finally { sq.running = false; renderDbBar(); renderResult(); }
+}
+// A table plan (MySQL/MariaDB) as aligned text, for the chat.
+function planAsText(p) {
+  if (p.format === 'text') return p.text;
+  const rows = [p.columns, ...p.rows.map((r) => r.map((v) => (v == null ? 'NULL' : v)))];
+  const w = p.columns.map((_, i) => Math.min(40, Math.max(...rows.map((r) => String(r[i]).length))));
+  return rows.map((r) => r.map((v, i) => String(v).slice(0, 40).padEnd(w[i])).join(' | ').replace(/\s+$/, '')).join('\n');
+}
+// Tables named in the statement (whole words, case ignored), longest names first, at most 6.
+function planTables(stmt, tables) {
+  const s = stmt.toLowerCase();
+  const found = [];
+  for (const t of [...tables].sort((a, b) => b.name.length - a.name.length)) {
+    const n = t.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(^|[^\\w$#])${n}($|[^\\w$#])`).test(s) && !found.some((f) => f.name.toLowerCase() === t.name.toLowerCase())) found.push(t);
+    if (found.length >= 6) break;
+  }
+  return found;
+}
+async function sqlPlanToChat() {
+  const r = sq.result && sq.result.plan; const c = curConn();
+  if (!r || !c) return;
+  toast('테이블 구조를 읽는 중…');
+  const parts = [];
+  try {
+    if (!sq.tables || sq.tablesFor !== c.id) { sq.tables = (await api('GET', `/api/sql/${c.id}/schema`)).tables; sq.tablesFor = c.id; }
+    for (const t of planTables(r.statement, sq.tables || [])) {
+      try {
+        const x = await api('GET', `/api/sql/${c.id}/schema?` + q({ table: t.name, ...(t.schema ? { schema: t.schema } : {}) }));
+        parts.push(tableText({ ...t, columns: x.columns, indexes: x.indexes }));
+      } catch { /* a table we cannot read: left out */ }
+    }
+  } catch { /* no table list: the plan alone */ }
+  const info = r.info ? `${r.info.product} ${r.info.version}` : (KIND_NAME[c.kind] || c.kind);
+  let text = [`[SQL 실행 계획 · ${info.trim()}]`, '쿼리:', '```sql', r.statement, '```',
+    `실행 계획${r.analyzed ? ' (실제로 실행해서 잰 값)' : ' (실행하지 않은 예상)'}:`, '```', planAsText(r), '```', ...parts].join('\n');
+  if (text.length > 30000) {
+    text = text.slice(0, 30000);
+    if ((text.match(/^```/gm) || []).length % 2) text += '\n```'; // cut inside a block: close it
+    text += '\n…(길어서 잘림)';
+  }
+  closeDbView();
+  insertText('\n' + text + '\n');
+  toast(parts.length ? `쿼리·계획·테이블 ${parts.length}개를 입력창에 넣었습니다` : '쿼리와 계획을 입력창에 넣었습니다');
+}
+function renderPlan(box, r) {
+  const head = `${r.analyzed ? '실제 실행 계획' : '실행 계획 (실행하지 않음)'} · ${r.ms}ms`;
+  box.append(h('div', { class: 'db-info' }, head,
+    h('span', { class: 'grow' }),
+    r.canAnalyze && r.read && !r.analyzed && !r.inTx ? h('button', { class: 'btn small', title: '조회를 실제로 실행해 걸린 시간과 행 수를 잽니다 (읽기 전용, 최대 30초)', onclick: () => sqlPlan(true, sq.result.what) }, '실제 실행') : null,
+    h('button', { class: 'btn small', onclick: () => copyText(planAsText(r)).then(() => toast('복사했습니다'), () => toast('복사하지 못했습니다')) }, '복사'),
+    h('button', { class: 'btn small primary', onclick: sqlPlanToChat, title: '쿼리, 계획, 쓰는 테이블의 구조를 입력창에 넣습니다 (보내지는 않음)' }, '대화에 붙이기')));
+  if (r.format === 'text') { box.append(h('div', { class: 'db-scroll' }, h('pre', { class: 'db-plan' }, r.text || '(빈 계획)'))); return; }
+  const table = h('table', { class: 'db-table' });
+  table.append(h('thead', null, h('tr', null, ...r.columns.map((n) => h('th', null, n)))));
+  table.append(h('tbody', null, ...r.rows.map((row) => h('tr', null, ...row.map((v) => h('td', { class: v === null ? 'null' : '' }, v === null ? 'NULL' : v))))));
+  box.append(h('div', { class: 'db-scroll' }, table));
+}
 async function sqlConfirm() {
   const k = sq.confirm; if (!k) return;
   closeSheet();
@@ -282,6 +362,7 @@ function renderResult() {
     return;
   }
   if (r.note) { box.append(h('div', { class: 'db-note' }, r.note)); return; }
+  if (r.plan) { renderPlan(box, r.plan); return; }
   if (!r.columns) {
     box.append(h('div', { class: 'db-note' }, `${r.updateCount != null && r.updateCount >= 0 ? r.updateCount + '행 바뀜' : '실행했습니다'} · ${r.ms}ms${r.inTx ? ' · 커밋이나 롤백을 누르기 전에는 반영되지 않습니다' : ''}`));
     return;

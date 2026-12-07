@@ -165,6 +165,13 @@ const PRAGMA_READ = new Set([...PRAGMA_READ_ARG, 'DATABASE_LIST', 'COMPILE_OPTIO
 const TX_FIRST = new Set(['COMMIT', 'ROLLBACK', 'BEGIN', 'START', 'SAVEPOINT', 'RELEASE', 'END', 'ABORT', 'XA']);
 // MySQL commits what is pending before these too (besides DDL).
 const MYSQL_COMMITS = new Set(['LOCK', 'UNLOCK', 'OPTIMIZE', 'REPAIR', 'CHECK', 'FLUSH', 'RESET', 'CACHE', 'INSTALL', 'UNINSTALL', 'LOAD', 'CHANGE', 'STOP']);
+// Statements whose plan can be shown (EXPLAIN never runs them; ANALYZE does, reads only).
+const EXPLAINABLE = new Set(['SELECT', 'WITH', 'INSERT', 'UPDATE', 'DELETE', 'MERGE', 'REPLACE', 'VALUES', 'TABLE']);
+const PLAN_LINES = 2000;
+// ANALYZE runs the statement: plain queries only (MariaDB's ANALYZE TABLE t is maintenance
+// that commits, so TABLE/VALUES are left out everywhere).
+const ANALYZABLE = new Set(['SELECT', 'WITH']);
+const undoFailed = () => Object.assign(new Error('실행 계획을 되돌리지 못했습니다'), { planUndoFailed: true });
 const DDL_FIRST = new Set(['CREATE', 'ALTER', 'DROP', 'TRUNCATE', 'RENAME', 'GRANT', 'REVOKE', 'COMMENT', 'ANALYZE', 'PURGE', 'FLASHBACK']);
 
 // -> { sql, write, ddl, first }
@@ -578,6 +585,24 @@ function oracleAdapter(spec) {
         if (ro) await conn.rollback().catch(() => {});
       }
     },
+    // EXPLAIN PLAN writes its rows into PLAN_TABLE (a temporary table), which a read-only
+    // transaction refuses (ORA-01456, checked on 11g and 23). So no read-only transaction
+    // here: in a transaction a savepoint before it and back to it after, else a rollback.
+    // The statement itself is never run.
+    async explain(text, { inTx, id }) {
+      if (inTx) await conn.execute('SAVEPOINT pocket_plan');
+      try {
+        await conn.execute(`EXPLAIN PLAN SET STATEMENT_ID = '${id}' FOR ${text}`);
+        const r = await conn.execute("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', :id, 'TYPICAL'))", [id], { outFormat: ora.OUT_FORMAT_ARRAY, maxRows: PLAN_LINES });
+        return { lines: r.rows.map((x) => (x[0] == null ? '' : String(x[0]))) };
+      } finally {
+        // Not undone: the PLAN_TABLE rows would go out with the next commit. The caller closes the connection.
+        let ok = true;
+        if (inTx) await conn.execute('ROLLBACK TO SAVEPOINT pocket_plan').catch(() => { ok = false; });
+        else await conn.rollback().catch(() => { ok = false; });
+        if (!ok) throw undoFailed();
+      }
+    },
     cancel: () => conn && conn.break(),
     begin: async () => {},
     commit: () => conn.commit(),
@@ -832,6 +857,13 @@ function jdbcAdapter(spec) {
       return { lost: true };
     },
     takeLost: () => { const l = lost; lost = false; return l; },
+    // Oracle and Tibero: EXPLAIN PLAN in the helper, as for the Thin driver (see there).
+    ...(isOracle || /^jdbc:(oracle|tibero):/i.test(url) ? {
+      explain: async (text, { inTx, id }) => {
+        const t = /;\s*$/.test(text) ? text.replace(/;\s*$/, '') : text;
+        return { lines: answer(await call({ op: 'explain', sql: t, statementId: id, inTx: Boolean(inTx), maxLines: PLAN_LINES, timeoutSec: Math.ceil(QUERY_MS / 1000) })).lines };
+      },
+    } : {}),
     // PostgreSQL through JDBC: a failed statement spoils the transaction there too.
     ...(/^jdbc:postgresql:/i.test(url) ? {
       savepoint: async () => answer(await call({ op: 'savepoint' })),
@@ -925,6 +957,92 @@ class Conn {
       if (e instanceof HttpError && at.from != null) e.extra = { ...(e.extra || {}), ...at }; // which statement failed
       throw e;
     }
+  }
+  // The plan of one statement (POST /api/sql/:id/explain {sql, cursor?, analyze?}).
+  // EXPLAIN alone never runs the statement. ANALYZE runs it, so only for reads, and like
+  // any read: in a read-only transaction that is rolled back (or inside the open one).
+  planKind() {
+    const kind = scanKind(this.spec);
+    const product = String((this.info && this.info.product) || '');
+    const ver = String((this.info && this.info.version) || '');
+    const [maj, min, pat] = (ver.match(/\d+/g) || []).map(Number);
+    const atLeast = (a, b, c) => maj > a || (maj === a && (min > b || (min === b && (pat || 0) >= c)));
+    const mysql8 = /^mysql$/i.test(product) && atLeast(8, 0, 18);
+    const mariadb = /mariadb/i.test(product) || /mariadb/i.test(ver);
+    if (this.a.explain) return { how: 'oracle', analyze: null };
+    if (kind === 'postgres') return { how: 'postgres', analyze: 'EXPLAIN (ANALYZE, BUFFERS) ' };
+    if (kind === 'mysql') return { how: mariadb ? 'mariadb' : 'mysql', analyze: mariadb ? 'ANALYZE ' : (mysql8 ? 'EXPLAIN ANALYZE ' : null), tree: !mariadb && atLeast(8, 0, 16) };
+    if (kind === 'sqlite') return { how: 'sqlite', analyze: null };
+    return null;
+  }
+  async explain(b) {
+    const cursor = Number.isInteger(b.cursor) ? b.cursor : undefined;
+    const c = classify(b.sql, scanKind(this.spec), cursor);
+    const at = cursor != null ? { from: c.from, to: c.to } : {};
+    const pk = this.planKind();
+    if (!pk) throw new HttpError(400, '이 DB는 실행 계획 보기를 지원하지 않습니다', at);
+    if (!EXPLAINABLE.has(c.first) || c.ddl || /^\s*(BEGIN|DECLARE)\b/i.test(c.sql)) throw new HttpError(400, '실행 계획은 SELECT·INSERT·UPDATE·DELETE·MERGE 문장만 볼 수 있습니다', at);
+    const analyze = Boolean(b.analyze);
+    if (analyze && (c.write || !ANALYZABLE.has(c.first))) throw new HttpError(400, '실제로 실행해 보는 계획은 SELECT·WITH 조회 문장만 됩니다', at);
+    if (analyze && !pk.analyze) throw new HttpError(400, '이 DB에서는 실제 실행 계획을 볼 수 없습니다', at);
+    // In an open transaction a read is not wrapped in a read-only one: no ANALYZE there.
+    if (analyze && this.inTx) throw new HttpError(409, '트랜잭션이 열려 있는 동안에는 실제 실행 계획을 볼 수 없습니다. 커밋이나 롤백한 뒤에 하세요', at);
+    const text = c.sql.replace(/;\s*$/, '');
+    const out = await this.lock(async () => {
+      this.checkLost();
+      const t0 = Date.now();
+      this.cancelled = false; this.timedOut = false;
+      const timer = setTimeout(() => { this.timedOut = true; this.cancel().catch(() => {}); }, QUERY_MS);
+      try {
+        if (pk.how === 'oracle') {
+          const id = 'POCKET' + crypto.randomBytes(6).toString('hex').toUpperCase();
+          const r = await this.a.explain(text, { inTx: this.inTx, id });
+          return { format: 'text', text: r.lines.join('\n').replace(/\s+$/, ''), ms: Date.now() - t0 };
+        }
+        const pre = analyze ? pk.analyze
+          : pk.how === 'postgres' ? 'EXPLAIN '
+          : pk.how === 'sqlite' ? 'EXPLAIN QUERY PLAN '
+          : pk.tree ? 'EXPLAIN FORMAT=TREE ' : 'EXPLAIN ';
+        let r;
+        // MySQL/MariaDB refuse EXPLAIN of a write in a read-only transaction: outside a
+        // transaction it runs in an ordinary one that is rolled back. (A read-only
+        // connection's session refuses it too: then the database's error is shown.)
+        if (c.write && (pk.how === 'mysql' || pk.how === 'mariadb') && !this.inTx && !this.spec.readOnly) {
+          await this.a.begin();
+          try { r = await this.a.run(pre + text, { max: PLAN_LINES, read: true, wrap: false }); } finally { let ok = true; await this.a.rollback().catch(() => { ok = false; }); if (!ok) throw undoFailed(); }
+        } else if (this.inTx && this.a.savepoint) {
+          // A plan keeps nothing: always back to before it.
+          await this.a.savepoint();
+          try { r = await this.a.run(pre + text, { max: PLAN_LINES, read: true, wrap: false }); } finally { let ok = true; await this.a.undoSavepoint().catch(() => { ok = false; }); if (!ok) throw undoFailed(); }
+        } else r = await this.a.run(pre + text, { max: PLAN_LINES, read: true, wrap: !this.inTx });
+        const ms = Date.now() - t0;
+        const rows = r.rows || [];
+        if (pk.how === 'sqlite') {
+          // id, parent, notused, detail: a tree by parent
+          const kids = new Map();
+          for (const [id, parent, , detail] of rows) { if (!kids.has(parent)) kids.set(parent, []); kids.get(parent).push([id, detail]); }
+          const lines = []; const seen = new Set();
+          const walk = (p, depth) => { for (const [id, detail] of kids.get(p) || []) { if (seen.has(id)) continue; seen.add(id); lines.push('  '.repeat(depth) + (depth ? '└ ' : '') + detail); walk(id, depth + 1); } };
+          walk(0, 0);
+          if (!lines.length) for (const row of rows) lines.push(String(row[3] ?? row.join(' ')));
+          return { format: 'text', text: lines.join('\n'), ms };
+        }
+        // One text column (PostgreSQL, MySQL's TREE and EXPLAIN ANALYZE): the lines. Else a table.
+        if (r.columns && r.columns.length === 1) return { format: 'text', text: rows.map((x) => String(x[0] ?? '')).join('\n'), ms };
+        return { format: 'table', columns: (r.columns || []).map((x) => x.name), rows: rows.map((row) => row.map((v) => (v == null ? null : String(v)))), ms };
+      } catch (e) {
+        if (e && e.planUndoFailed) {
+          this.drop('실행 계획을 되돌리지 못해 접속을 닫았습니다. 커밋하지 않은 변경은 서버가 세션을 정리할 때 롤백됩니다.');
+          throw new HttpError(502, '실행 계획을 되돌리지 못해 접속을 닫았습니다', { closed: true, ...at });
+        }
+        if (this.timedOut) throw new HttpError(408, `${QUERY_MS / 1000}초가 넘어 취소했습니다`);
+        if (this.cancelled) throw new HttpError(409, '취소했습니다');
+        const err = dbError(e, this);
+        if (at.from != null) err.extra = { ...(err.extra || {}), ...at };
+        throw err;
+      } finally { clearTimeout(timer); }
+    });
+    return { ...out, statement: text.slice(0, 20000), analyzed: analyze, read: !c.write, canAnalyze: Boolean(pk.analyze) && ANALYZABLE.has(c.first), info: this.info, inTx: this.inTx, txLeftMs: this.txLeft(), ...at };
   }
   askConfirm(c, max, at, detected = false) {
     this.ddlBlocked(c);
@@ -1163,6 +1281,7 @@ async function handle(method, parts, b) {
   }
   const c = getOpen(a);
   if (method === 'POST' && op === 'query') return c.query(b);
+  if (method === 'POST' && op === 'explain') return c.explain(b);
   if (method === 'POST' && op === 'confirm') return c.confirm(b);
   if (method === 'POST' && (op === 'commit' || op === 'rollback')) return c.end(op);
   if (method === 'POST' && op === 'cancel') return c.cancel();

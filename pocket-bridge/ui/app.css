@@ -556,6 +556,7 @@ body.wide #slash-pop { left: max(14px, calc((100% - 840px) / 2)); right: max(14p
 #db-result { flex: 1; min-height: 0; display: flex; flex-direction: column; padding-bottom: env(safe-area-inset-bottom); }
 .db-info { display: flex; align-items: center; gap: 8px; padding: 6px 8px; font-size: 12.5px; color: var(--muted); flex: none; }
 .db-scroll { flex: 1; min-height: 0; overflow: auto; }
+.db-plan { margin: 0; padding: 8px 10px; font: 12px/1.45 var(--mono, ui-monospace, monospace); white-space: pre; color: var(--text); }
 .db-table { border-collapse: separate; border-spacing: 0; font-family: var(--mono); font-size: 12.5px; }
 .db-table th, .db-table td { padding: 5px 9px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .db-table th { position: sticky; top: 0; background: var(--panel2); z-index: 1; font-weight: 600; }

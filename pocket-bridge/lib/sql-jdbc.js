@@ -69,6 +69,7 @@ public final class Helper {
       if ("open".equals(op)) open(req, r);
       else if (conn == null) throw new SQLException("not connected");
       else if ("query".equals(op)) query(req, r);
+      else if ("explain".equals(op)) explain(req, r);
       else if ("commit".equals(op)) { savepoint = null; conn.commit(); }
       else if ("rollback".equals(op)) { savepoint = null; conn.rollback(); }
       else if ("savepoint".equals(op)) savepoint = conn.setSavepoint();
@@ -134,6 +135,49 @@ public final class Helper {
     r.put("product", md.getDatabaseProductName());
     r.put("version", md.getDatabaseProductVersion());
     r.put("driver", md.getDriverName() + " " + md.getDriverVersion());
+  }
+
+  // Oracle / Tibero: EXPLAIN PLAN fills PLAN_TABLE, which a read-only transaction refuses.
+  // So read-only is lifted for it (a read-only connection never has a transaction open),
+  // and everything is undone after: back to a savepoint inside a transaction, else rollback.
+  // The statement itself is never run.
+  static void explain(Map<String, Object> req, Map<String, Object> r) throws SQLException {
+    String sql = str(req.get("sql"));
+    String id = str(req.get("statementId"));
+    if (!id.matches("POCKET[0-9A-F]{12}")) throw new IllegalArgumentException("bad statement id");
+    boolean inTx = Boolean.TRUE.equals(req.get("inTx"));
+    int maxLines = (int) num(req.get("maxLines"), 2000);
+    int timeout = (int) num(req.get("timeoutSec"), 30);
+    boolean wasRo = false;
+    try { wasRo = conn.isReadOnly(); } catch (SQLException e) { /* unknown: leave it */ }
+    Savepoint sp = null;
+    Statement st = null; PreparedStatement ps = null;
+    try {
+      if (wasRo) { conn.rollback(); conn.setReadOnly(false); }
+      if (inTx) sp = conn.setSavepoint();
+      st = conn.createStatement();
+      running = st;
+      st.setQueryTimeout(timeout);
+      st.execute("EXPLAIN PLAN SET STATEMENT_ID = '" + id + "' FOR " + sql);
+      ps = conn.prepareStatement("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', ?, 'TYPICAL'))");
+      running = ps;
+      ps.setQueryTimeout(timeout);
+      ps.setString(1, id);
+      List<Object> lines = new ArrayList<>();
+      try (ResultSet rs = ps.executeQuery()) { while (rs.next() && lines.size() < maxLines) { String s = rs.getString(1); lines.add(s == null ? "" : s); } }
+      r.put("lines", lines);
+    } finally {
+      running = null;
+      if (ps != null) try { ps.close(); } catch (SQLException e) { /* gone */ }
+      if (st != null) try { st.close(); } catch (SQLException e) { /* gone */ }
+      boolean bad = false;
+      if (sp != null) { try { conn.rollback(sp); } catch (SQLException e) { bad = true; } }
+      else { try { conn.rollback(); } catch (SQLException e) { bad = true; } }
+      if (wasRo) try { conn.setReadOnly(true); } catch (SQLException e) { bad = true; }
+      // PLAN_TABLE rows not undone, or read only not back: end the helper, so the server rolls
+      // the session back and the bridge reports the transaction lost and connects again.
+      if (bad) Runtime.getRuntime().halt(3);
+    }
   }
 
   static void query(Map<String, Object> req, Map<String, Object> r) throws SQLException {
