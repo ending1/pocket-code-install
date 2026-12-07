@@ -271,6 +271,11 @@ run "proot-distro 설치" pkg install -y proot-distro curl
 step 2/6 "Ubuntu 설치"
 if ub true >/dev/null 2>&1; then ok "이미 설치되어 있음"
 else run "Ubuntu 내려받기 (약 100MB)" proot-distro install ubuntu; fi
+# DNS: some mobile networks drop one of the two answers when IPv4 and IPv6 addresses are
+# asked for at once, and every lookup then waits the 5 s timeout. single-request-reopen
+# lets glibc notice the lost answer and ask again at once (the bridge launcher does the
+# same on start, for phones installed before this).
+ub sh -c '[ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ] && ! grep -q single-request /etc/resolv.conf && echo "options single-request-reopen" >>/etc/resolv.conf' >>"$LOG" 2>&1 || :
 
 # ---- 4. tools inside Ubuntu
 step 3/6 "개발 도구 설치 (Ubuntu 안)"

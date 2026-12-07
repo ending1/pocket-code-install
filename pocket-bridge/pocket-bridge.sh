@@ -12,12 +12,23 @@ health() { curl -s -m 2 "http://127.0.0.1:$PORT/api/health" 2>/dev/null | grep -
 ctl() { proot-distro login ubuntu -- env POCKET_PORT="$PORT" node /root/pocket-bridge/ctl.js "$@" 2>/dev/null; }
 ours() { pgrep -f 'pocket-bridge/server.js' >/dev/null 2>&1 || [ "$(ctl check)" = ours ]; }
 
+# Some mobile networks drop one of the two DNS answers when IPv4 and IPv6 addresses are
+# asked for at once, so every lookup in Ubuntu waited the 5 s resolver timeout (curl, git,
+# npm, Claude's own commands). single-request-reopen lets glibc notice the lost answer and
+# ask again at once. Added once, kept.
+dns_fix() {
+  rc="${PREFIX:-/data/data/com.termux/files/usr}/var/lib/proot-distro/installed-rootfs/ubuntu/etc/resolv.conf"
+  [ -f "$rc" ] && [ ! -L "$rc" ] && ! grep -q 'single-request' "$rc" && printf 'options single-request-reopen\n' >>"$rc"
+  return 0
+}
+
 start() {
   if health; then
     if ours; then echo "already running on 127.0.0.1:$PORT"; return 0; fi
     echo "port $PORT answers but it is not our bridge process: another app may be squatting it. Not starting."; return 1
   fi
   command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock >/dev/null 2>&1
+  dns_fix
   # proot-distro already binds shared storage at /sdcard. It becomes usable (and a
   # bridge root) once Termux has storage permission (termux-setup-storage).
   nohup proot-distro login ubuntu -- env POCKET_PORT="$PORT" node /root/pocket-bridge/server.js >>"$LOG" 2>&1 &
