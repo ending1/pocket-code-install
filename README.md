@@ -4,6 +4,11 @@
 (Termux 안의 Ubuntu에서 Claude Code가 돌고, Pocket Code 앱이 화면을 보여 줍니다.)
 Anthropic과 관계없는 비공식 개인 프로젝트입니다.
 
+## 문서 (PDF)
+
+- [Pocket Code 소개: 구성, 차별점, 활용 사례](docs/PocketCode-intro.pdf) (10쪽): 휴대폰 안에서 어떻게 돌아가는지, 공식 Claude 앱과 다른 점, 실제 업무에서 쓰는 예
+- [Pocket Code 사용자 가이드](docs/PocketCode-user-guide.pdf) (34쪽): 설치부터 화면별 사용법, 문제 해결까지 화면 캡처와 함께
+
 ## 가장 쉬운 방법: 앱부터 설치
 
 1. 휴대폰 브라우저로 이 페이지를 열고 [`PocketCode.apk`](PocketCode.apk) → Download 를 눌러 설치합니다.
@@ -79,6 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main/in
 | `bridge.json` | 앱의 업데이트 메뉴가 읽는 최신 버전과 파일 목록 |
 | `bridge/`, `version.json` | 브리지 0.16 이하가 업데이트할 때 읽는 예전 위치(0.17.0에 고정, 거기서 다시 업데이트하면 최신으로) |
 | `PocketCode.apk` | 안드로이드 앱 |
+| `docs/` | 소개 문서와 사용자 가이드(PDF) |
 
 ## 라이선스
 
