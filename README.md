@@ -1,8 +1,3 @@
-## 개발 동기
-
-와이프가 Realme C53(중국 저가폰)으로도 10분 정도 FHD급 동영상 인코딩을 능숙하게 다루는 것을 보면서
-휴대폰의 AP가 이제는 PC수준급으로 올라왔다는 점을 알게 되었고 폰으로 바이브코딩을 어떨까 생각으로부터 시작했습니다.
-
 # Pocket Code 설치
 
 안드로이드 휴대폰에서 Claude Code를 앱으로 쓰기 위한 설치 파일입니다.
@@ -96,3 +91,8 @@ curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main/in
 [MIT](LICENSE). 이 저장소의 스크립트, 브리지, 앱은 자유롭게 쓰고 고치고 다시 배포할 수 있습니다.
 
 Claude와 Claude Code는 Anthropic의 상표입니다. 이 프로젝트는 Anthropic과 관계없는 개인 프로젝트이며, Claude Code는 설치할 때 Anthropic이 배포하는 공식 CLI를 그대로 받아 씁니다.
+
+## 개발 동기
+
+와이프가 Realme C53(중국 저가폰)으로도 10분 정도 FHD급 동영상 인코딩을 능숙하게 다루는 것을 보면서
+휴대폰의 AP가 이제는 PC수준급으로 올라왔다는 점을 알게 되었고 폰으로 바이브코딩을 어떨까 생각으로부터 시작했습니다.
