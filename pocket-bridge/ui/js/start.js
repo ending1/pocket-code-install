@@ -225,6 +225,27 @@ function openAccount() { closeOverlays(); authShown = ''; openSheet('account', $
 $('#btn-account').onclick = openAccount;
 $('#btn-update').onclick = () => { closeOverlays(); upd.note = ''; openSheet('update', $('#btn-update')); checkUpdate(false); };
 $('#btn-doctor').onclick = () => { closeOverlays(); openSheet('doctor', $('#btn-doctor')); runDoctor(); };
+
+// The drawer's settings and tools fold under one row (open or closed is remembered).
+// Folded, the row says what needs a look: a new version, a warning, else the usage.
+function setFootOpen(open) {
+  $('.drawer-foot').classList.toggle('open', open);
+  $('#btn-foot-more').setAttribute('aria-expanded', String(open));
+  store('pocketFootOpen', open ? '1' : null);
+}
+$('#btn-foot-more').onclick = () => setFootOpen(!$('.drawer-foot').classList.contains('open'));
+setFootOpen(load('pocketFootOpen') === '1');
+function footSummary() {
+  const rows = [...$('#foot-more').querySelectorAll('.foot-row')].filter((r) => !r.hidden && (r.classList.contains('new') || r.classList.contains('warn')));
+  const words = rows.map((r) => { const m = $('.muted', r); return (m && m.textContent.trim()) || $('.grow', r).textContent; });
+  const t = $('#btn-foot-more');
+  t.classList.toggle('new', rows.some((r) => r.classList.contains('new')));
+  t.classList.toggle('warn', rows.some((r) => r.classList.contains('warn')));
+  const text = words.length ? words.join(' · ') : $('#usage-mini').textContent;
+  if ($('#foot-more-mini').textContent !== text) $('#foot-more-mini').textContent = text;
+}
+new MutationObserver(footSummary).observe($('#foot-more'), { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden'] });
+footSummary();
 $('#btn-changes').onclick = (e) => { if (sheetKind === 'changes') { closeSheet(); return; } openSheet('changes', e.currentTarget); loadChanges(); };
 $('#sheet-scrim').onclick = closeSheet;
 window.addEventListener('resize', placeSheet);

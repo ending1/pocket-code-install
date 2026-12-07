@@ -95,6 +95,8 @@ async function applySetting(change) {
 let sheetKind = null; let sheetAnchor = null;
 function openSheet(kind, anchor) {
   sheetKind = kind; sheetAnchor = anchor;
+  // Wide screens place the sheet beside its drawer row: unfold the settings if the row is folded away.
+  if (isWide() && anchor && anchor.closest && anchor.closest('#foot-more')) setFootOpen(true);
   renderSheet();
   $('#sheet').classList.remove('hidden'); $('#sheet-scrim').classList.remove('hidden');
   for (const c of document.querySelectorAll('.chip, .ring')) c.classList.toggle('on', c === anchor);

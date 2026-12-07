@@ -31,6 +31,12 @@
       <div id="hist-list"></div>
     </div>
     <div class="drawer-foot">
+      <!-- Settings and tools fold under one row so the session list keeps the room;
+           the row shows what needs a look (a new version, a warning) while folded. -->
+      <button id="btn-foot-more" class="foot-row foot-toggle" aria-expanded="false" aria-controls="foot-more">
+        <span class="foot-icon">⚙</span><span class="grow">설정과 도구</span><span id="foot-more-mini" class="muted"></span><span class="foot-chev">▸</span>
+      </button>
+      <div id="foot-more" class="foot-more">
       <button id="btn-account" class="foot-row">
         <span class="foot-icon">◉</span><span class="grow">Claude 계정</span><span id="account-mini" class="muted"></span>
       </button>
@@ -55,6 +61,7 @@
       <button id="btn-tools" class="foot-row" hidden>
         <span class="foot-icon">⚒</span><span class="grow">개발 도구 관리</span><span class="muted">Java · Python</span>
       </button>
+      </div>
     </div>
   </aside>
   <div id="split-left" class="splitter" data-var="--left-w" data-side="left"></div>
