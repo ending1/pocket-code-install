@@ -40,7 +40,7 @@ const Ext = require('./lib/ext');
 const DocText = require('./lib/doctext');
 const Update = require('./lib/update');
 
-const VERSION = '0.26.0';
+const VERSION = '0.26.1';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
 

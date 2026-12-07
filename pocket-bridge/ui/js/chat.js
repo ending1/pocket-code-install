@@ -460,7 +460,12 @@ async function openStream(id) {
   }
   if (id !== state.sessionId) return;
   const es = new EventSource(`/api/sessions/${id}/events?${q({ since: state.lastSeq, ticket })}`);
-  es.onopen = () => { state.downSince = 0; state.restoreNoted = false; if (state.reconnectNoted) { sys('다시 연결됨'); state.reconnectNoted = false; } };
+  es.onopen = () => {
+    const back = state.reconnectNoted || state.restoreNoted || state.streamDropped; // after a break: maybe a new bridge
+    state.downSince = 0; state.restoreNoted = false; state.streamDropped = false;
+    if (state.reconnectNoted) { sys('다시 연결됨'); state.reconnectNoted = false; }
+    if (back) checkBridgeVersion();
+  };
   es.onmessage = (ev) => {
     try {
       const e = JSON.parse(ev.data);
@@ -472,7 +477,7 @@ async function openStream(id) {
   es.onerror = () => {
     es.close();
     if (state.es !== es) return;
-    state.verifiedAt = 0;
+    state.verifiedAt = 0; state.streamDropped = true;
     state.reconnectTimer = setTimeout(() => openStream(id), 2000);
   };
   state.es = es;

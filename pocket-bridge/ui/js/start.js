@@ -46,7 +46,34 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && state.auth && (LOGIN_ACTIVE.has(state.auth.login.state) || sheetKind === 'account')) fetchAuth(true);
   // Back from Android settings (notifications, battery): show the new state.
   if (!document.hidden) window.pocketHealthChanged();
+  if (!document.hidden) checkBridgeVersion();
 });
+
+// The bridge came back as another version while this page stayed open (updated from the
+// shell, or restarted on its own): these scripts are the old ones. Reload at once when
+// nothing would be lost; else say so once, with a button, and look again next time.
+function pageHasWork() {
+  return Boolean(($('#input').value || '').trim() || attach.items.length || attach.busy
+    || state.tabs.some((t) => t.dirty) || sheetKind || sq.running);
+}
+async function checkBridgeVersion() {
+  if (!state.info || !state.info.version || state.versionChecking) return;
+  state.versionChecking = true;
+  try {
+    const r = await fetch('/api/health', { cache: 'no-store' });
+    const v = r.ok ? (await r.json()).version : null;
+    if (!v || v === state.info.version) return;
+    if (!pageHasWork()) { sqlSaveText(); location.reload(); return; }
+    if (state.versionNoted === v) return;
+    state.versionNoted = v;
+    const msg = `브리지가 ${v}(으)로 바뀌었습니다. 화면을 새로 불러와야 새 기능이 보입니다`;
+    const reload = () => { sqlSaveText(); location.reload(); };
+    if (state.sessionId) {
+      log().append(h('div', { class: 'sys' }, msg + ' ', h('button', { class: 'btn small', onclick: reload }, '새로 불러오기')));
+      scrollDown(true);
+    } else toast(msg + ' (입력 중인 글을 비우거나 앱으로 돌아오면 다시 확인합니다)');
+  } catch { /* not answering: the stream's reconnect looks again */ } finally { state.versionChecking = false; }
+}
 $('#btn-keepon').onclick = () => {
   keepOn.enabled = !keepOn.enabled;
   store('pocketKeepOn', keepOn.enabled ? '1' : '0');
