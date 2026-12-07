@@ -131,8 +131,61 @@ function addToolCard(block, ts) {
     body);
   card.toolInput = block.input;
   state.toolCards.set(block.id, card);
-  log().append(card);
+  if (groupable(block.name)) {
+    const g = toolGroup();
+    card.group = g; g.cards.push(card);
+    $('.group-list', g).append(card);
+    updateGroup(g);
+  } else log().append(card);
   tick();
+}
+
+// Tool steps in a row fold into one line, as in the desktop app: "작업 중 · <what>" while
+// they run, "명령 3개 · 읽기 1개" after; a tap opens the cards. File edits, subagents, the
+// checklist and questions stay as cards of their own. Anything else in the log ends a group.
+const groupable = (name) => !(isSubagent(name) || EDIT_TOOLS.has(name) || ['TodoWrite', 'AskUserQuestion', 'ExitPlanMode'].includes(name));
+function toolGroup() {
+  const last = log().lastElementChild;
+  if (last && last.classList.contains('tool-group')) return last;
+  const g = h('div', { class: 'tool-group' },
+    h('div', { class: 'group-head', onclick: () => g.classList.toggle('open') },
+      h('span', { class: 'group-mark' }), h('span', { class: 'group-text' }), h('span', { class: 'group-state' })),
+    h('div', { class: 'group-list' }));
+  g.cards = [];
+  log().append(g);
+  return g;
+}
+function updateGroup(g) {
+  const cards = g.cards;
+  const now = Date.now();
+  const running = cards.filter((c) => c.classList.contains('running'));
+  const errors = cards.filter((c) => c.classList.contains('error')).length;
+  const start = Math.min(...cards.map((c) => Number(c.dataset.start) || now));
+  const what = (c) => String((c.dataset.name === 'Bash' && c.toolInput && c.toolInput.description) || toolSummary(c.dataset.name, c.toolInput) || '').replace(/\s+/g, ' ');
+  let text, st;
+  if (running.length) {
+    // A step still waiting for approval comes first; otherwise the newest running one.
+    const asked = new Set([...state.permCards.values()].filter((p) => p.answer).map((p) => p.toolUseId));
+    const c = running.find((x) => asked.has(x.dataset.id)) || running[running.length - 1];
+    const waiting = asked.has(c.dataset.id);
+    text = (waiting ? '승인 대기' : '작업 중') + ' · ' + toolLabel(c.dataset.name) + (what(c) ? ': ' + what(c) : '');
+    st = fmtElapsed(now - start);
+  } else {
+    if (cards.length === 1) text = toolLabel(cards[0].dataset.name) + (what(cards[0]) ? ' · ' + what(cards[0]) : '');
+    else {
+      const counts = new Map();
+      for (const c of cards) { const l = toolLabel(c.dataset.name); counts.set(l, (counts.get(l) || 0) + 1); }
+      text = [...counts].map(([l, n]) => `${l} ${n}개`).join(' · ');
+    }
+    // A step with no end time was cut off (stopped, session ended) and never got a result.
+    const cut = cards.filter((c) => !c.dataset.end).length;
+    const end = Math.max(...cards.map((c) => Number(c.dataset.end) || Number(c.dataset.start) || 0));
+    st = (errors ? `오류 ${errors}` : cut ? '중단됨' : '완료') + (end > start ? ' · ' + fmtElapsed(end - start) : '');
+  }
+  g.classList.toggle('running', running.length > 0);
+  g.classList.toggle('error', errors > 0);
+  $('.group-text', g).textContent = text;
+  $('.group-state', g).textContent = st;
 }
 
 function addToolResult(block, ts) {

@@ -108,6 +108,20 @@ body.drawer-open #drawer { transform: none; }
 .tool-body { border-top: 1px solid var(--line); padding: 6px 11px; display: none; }
 .tool.open .tool-body { display: block; }
 .tool-body pre { margin: 0; max-height: 50vh; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+/* Tool steps in a row, folded into one line (chat.js toolGroup). */
+.tool-group { align-self: stretch; font-size: 13px; }
+.group-head { display: flex; gap: 7px; align-items: baseline; padding: 3px 2px; color: var(--muted); cursor: pointer; user-select: none; }
+.group-mark { flex: none; width: 10px; font-size: 11px; }
+.group-mark::before { content: "▸"; }
+.tool-group.open .group-mark::before { content: "▾"; }
+.tool-group.running .group-mark::before { content: "●"; color: var(--warn); animation: pulse 1.2s infinite; }
+.group-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-group.running .group-text { color: var(--text); }
+.group-state { flex: none; font-size: 12px; }
+.tool-group.error .group-state { color: var(--err); }
+.tool-group.running .group-state { color: var(--warn); }
+.group-list { display: none; flex-direction: column; gap: 6px; margin-top: 4px; }
+.tool-group.open .group-list { display: flex; }
 
 .perm { align-self: stretch; border: 1.5px solid var(--warn); background: #2c271d; border-radius: 14px; padding: 11px; }
 .perm h4 { margin: 0 0 6px; font-size: 14px; }

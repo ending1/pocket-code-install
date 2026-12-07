@@ -139,6 +139,7 @@ function tick() {
   for (const c of running) {
     $('.tool-state', c).textContent = (waiting.has(c.dataset.id) ? '승인 대기 ' : '실행 중 ') + fmtElapsed(now - Number(c.dataset.start));
   }
+  for (const g of new Set(running.map((c) => c.group).filter(Boolean))) updateGroup(g);
 }
 setInterval(tick, 1000);
 
@@ -160,4 +161,5 @@ function finishTool(card, label) {
   card.classList.remove('running');
   const secs = card.dataset.start ? ' · ' + fmtElapsed((Number(card.dataset.end) || Date.now()) - Number(card.dataset.start)) : '';
   $('.tool-state', card).textContent = label + secs;
+  if (card.group) updateGroup(card.group);
 }
