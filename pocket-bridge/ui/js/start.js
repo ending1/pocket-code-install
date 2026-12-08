@@ -201,6 +201,25 @@ $('#input').addEventListener('keydown', (e) => {
   if (e.key === 'Tab' && !e.shiftKey && !e.isComposing && !$('#input').value && useSuggestion()) e.preventDefault();
 });
 $('#btn-suggest').onclick = () => { useSuggestion(); };
+// On a phone there is no Tab key: a swipe to the right across the empty box
+// takes the suggestion too. Touch events, because a horizontal pan on a
+// textarea can cancel pointer events in the WebView.
+(() => {
+  const i = $('#input');
+  let start = null;
+  i.addEventListener('touchstart', (e) => {
+    start = e.touches.length === 1 && shownSuggestion()
+      ? { x: e.touches[0].clientX, y: e.touches[0].clientY, t: Date.now() } : null;
+  }, { passive: true });
+  i.addEventListener('touchcancel', () => { start = null; }, { passive: true });
+  i.addEventListener('touchend', (e) => {
+    if (!start) return;
+    const t = e.changedTouches[0], dx = t.clientX - start.x, dy = Math.abs(t.clientY - start.y);
+    const quick = Date.now() - start.t < 1000;
+    start = null;
+    if (quick && dx >= 50 && dy < dx / 2 && useSuggestion()) e.preventDefault();
+  });
+})();
 $('#input').addEventListener('focus', () => { if (!slash.list.length) loadCommands().then(slashUpdate); });
 $('#input').addEventListener('blur', () => setTimeout(() => $('#slash-pop').classList.add('hidden'), 150));
 $('#input').addEventListener('keydown', (e) => {
