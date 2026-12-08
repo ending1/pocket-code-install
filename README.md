@@ -28,7 +28,7 @@ Play 스토어 버전은 오래되어 동작하지 않습니다. 아래에서 �
 (이 페이지를 휴대폰 브라우저로 열고 오른쪽 복사 버튼을 누르면 편합니다. Termux 화면을 길게 누르면 붙여넣기가 나옵니다.)
 
 ```
-curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/ending1/pocket-code-install/main/install.sh | bash
 ```
 
 설치 중에 묻는 것:
