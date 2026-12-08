@@ -108,6 +108,7 @@ function setStatus(status, ts) {
   }
   tick();
   updateKeepOn();
+  renderSuggestion();
 }
 
 function fmtElapsed(ms) {

@@ -157,6 +157,8 @@ body.drawer-open #drawer { transform: none; }
 .composer-box { background: var(--panel2); border: 1px solid var(--line); border-radius: 22px; padding: 10px 10px 8px 14px; }
 #input { width: 100%; resize: none; border: 0; outline: 0; background: none; padding: 2px 0 6px; min-height: 28px; max-height: 40vh; }
 #input::placeholder { color: var(--muted); }
+/* A suggested next request: one line, cut with … (the ↵ button puts the whole text in). */
+#input.suggesting::placeholder { font-style: italic; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .composer-bar { display: flex; align-items: center; gap: 6px; }
 .chip { border: 0; background: none; color: var(--muted); font-size: 13px; padding: 5px 8px; border-radius: 8px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 48vw; }

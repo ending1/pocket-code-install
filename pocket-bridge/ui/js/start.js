@@ -115,7 +115,10 @@ function voiceUi(on) {
   // Never stuck on "listening": a recognizer that goes quiet is dropped after a minute.
   if (on) voice.guard = setTimeout(() => { if (voice.on) { voiceEnd(true); toast('음성 인식이 응답하지 않아 멈췄습니다.'); } }, 60000);
   $('#btn-mic').classList.toggle('on', on);
-  $('#input').placeholder = on ? '듣는 중… 말을 마치면 잠시 멈추세요' : 'Claude에게 요청…';
+  if (on) {
+    $('#input').placeholder = '듣는 중… 말을 마치면 잠시 멈추세요';
+    $('#input').classList.remove('suggesting'); $('#btn-suggest').classList.add('hidden');
+  } else renderSuggestion();
 }
 function voiceEnd(cancel) {
   if (cancel) { NATIVE.voiceCancel(); voiceUi(false); return; }
@@ -192,6 +195,12 @@ function slashPick(c) {
   autosize(); i.focus();
 }
 $('#input').addEventListener('input', () => { slash.sel = 0; slashUpdate(); });
+$('#input').addEventListener('input', renderSuggestion);
+// Tab in the empty box takes the greyed suggestion, as in the desktop app.
+$('#input').addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.shiftKey && !e.isComposing && !$('#input').value && useSuggestion()) e.preventDefault();
+});
+$('#btn-suggest').onclick = () => { useSuggestion(); };
 $('#input').addEventListener('focus', () => { if (!slash.list.length) loadCommands().then(slashUpdate); });
 $('#input').addEventListener('blur', () => setTimeout(() => $('#slash-pop').classList.add('hidden'), 150));
 $('#input').addEventListener('keydown', (e) => {

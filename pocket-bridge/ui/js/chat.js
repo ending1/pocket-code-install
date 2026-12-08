@@ -319,6 +319,7 @@ function onEvent(e) {
       state.cur = { model: e.model, resolvedModel: e.resolvedModel, effort: e.effort, permissionMode: e.permissionMode };
       renderChips(); break;
     case 'user_sent': {
+      state.suggestStale = true; setSuggestion(null);
       log().append(userBubble(e.text, e));
       const t = e.text || (e.images ? `사진 ${e.images}장` : '');
       if (!state.title && t) { state.title = t; $('#session-label').textContent = t; }
@@ -344,7 +345,11 @@ function onEvent(e) {
       sys('↻ 브리지가 다시 시작되어 이 대화를 자동으로 이어서 열었습니다.' + more);
       refreshSessions(); break;
     }
+    case 'prefs':
+      if (state.info) state.info.promptSuggestions = e.promptSuggestions;
+      renderSuggestion(); if (sheetKind === 'mode') renderSheet(); break;
     case 'exited':
+      setSuggestion(null);
       if (e.restarting) { setStatus('exited'); sys('브리지가 다시 시작되는 중입니다. 이 대화는 다시 켜지면 자동으로 이어집니다.'); break; }
       setStatus('exited');
       log().append(h('div', { class: 'sys' }, `세션 종료됨 (code ${e.code}) `,
@@ -364,6 +369,11 @@ function onEvent(e) {
 }
 
 function onClaude(m, ts) {
+  // A suggestion made just before the CLI read the new message can arrive after
+  // user_sent: from user_sent until that turn's result, suggestions are stale.
+  if (m.type === 'prompt_suggestion') { if (!state.suggestStale) setSuggestion(m.suggestion); return; }
+  if (m.type === 'assistant') setSuggestion(null); // a turn is running again
+  if (m.type === 'result') state.suggestStale = false;
   if (m.type === 'system' && m.subtype === 'init') {
     if (state.cur && !state.cur.resolvedModel) { state.cur.resolvedModel = m.model; renderChips(); }
     if (Array.isArray(m.slash_commands)) slash.list = m.slash_commands;
@@ -410,7 +420,7 @@ async function connect(id) {
   clearTimeout(state.reconnectTimer);
   state.sessionId = id; store('pocketSession', id);
   if (state.mcp && state.mcp.sessionId !== id) resetMcp();
-  state.lastSeq = 0; state.reconnectNoted = false; state.title = null;
+  state.lastSeq = 0; state.reconnectNoted = false; state.title = null; state.suggestStale = false; setSuggestion(null);
   state.toolCards.clear(); state.permCards.clear(); state.subSteps.clear(); state.todos = null; state.seenUuids.clear();
   log().replaceChildren(); updateEmpty();
   $('#btn-changes').classList.remove('hidden'); chg.data = null;
@@ -441,7 +451,7 @@ function startNew(cwd) {
   clearTimeout(state.reconnectTimer);
   state.sessionId = null; store('pocketSession', null);
   resetMcp();
-  state.cur = null; state.title = null; state.sessionCwd = null;
+  state.cur = null; state.title = null; state.sessionCwd = null; state.suggestStale = false; setSuggestion(null);
   state.toolCards.clear(); state.permCards.clear(); state.subSteps.clear(); state.todos = null; state.seenUuids.clear();
   state.newCwd = cwd || state.newCwd || state.info.defaultCwd;
   log().replaceChildren();
@@ -734,5 +744,40 @@ function copyText(text) {
   if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
 }
 
-function autosize() { const i = $('#input'); i.style.height = 'auto'; i.style.height = Math.min(i.scrollHeight, window.innerHeight * 0.4) + 'px'; }
+// ------------------------------------------------------------------ next-request suggestion
+// After a reply the CLI may guess the next request (bridge setting 다음 요청 제안).
+// It shows greyed in the empty box while Claude is idle; ↵ or Tab puts it in the box
+// to edit or send. Nothing is sent by itself.
+
+const INPUT_HINT = 'Claude에게 요청…';
+// Voice input is listening (start.js's voice state is not loaded yet when this file runs).
+const listening = () => $('#btn-mic').classList.contains('on');
+function setSuggestion(text) {
+  state.suggestion = typeof text === 'string' && text.trim() ? text.trim().slice(0, 500) : null;
+  renderSuggestion();
+}
+function shownSuggestion() {
+  const i = $('#input');
+  if (!state.suggestion || state.status !== 'idle' || listening() || i.value) return null;
+  return state.info && state.info.promptSuggestions === false ? null : state.suggestion;
+}
+function renderSuggestion() {
+  const i = $('#input');
+  if (listening()) return; // voiceUi owns the placeholder while listening
+  const s = shownSuggestion();
+  i.placeholder = s || INPUT_HINT;
+  i.classList.toggle('suggesting', Boolean(s));
+  $('#btn-suggest').classList.toggle('hidden', !s);
+}
+function useSuggestion() {
+  const s = shownSuggestion();
+  if (!s) return false;
+  const i = $('#input');
+  i.value = s; autosize(); renderSuggestion(); i.focus();
+  i.setSelectionRange(s.length, s.length);
+  return true;
+}
+
+// Also refreshes the suggestion: every place that sets the box's text calls this.
+function autosize() { const i = $('#input'); i.style.height = 'auto'; i.style.height = Math.min(i.scrollHeight, window.innerHeight * 0.4) + 'px'; renderSuggestion(); }
 function insertText(t) { const i = $('#input'); i.value = (i.value ? i.value.replace(/\s*$/, ' ') : '') + t; autosize(); closeOverlays(); i.focus(); }

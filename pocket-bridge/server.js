@@ -40,9 +40,43 @@ const Ext = require('./lib/ext');
 const DocText = require('./lib/doctext');
 const Update = require('./lib/update');
 
-const VERSION = '0.26.5';
+const VERSION = '0.27.0';
 // The updater runs a downloaded server with --self-check: load everything, start nothing.
 const SELF_CHECK = process.argv[2] === '--self-check';
+
+// ---------------------------------------------------------------- bridge-wide preferences
+
+// Kept on disk, so a restart or a restored session keeps the choice.
+// promptSuggestions: after each reply the CLI guesses the next request (one short extra
+// model call), which the app shows greyed in the empty input box.
+const PREFS_FILE = path.join(CONFIG.stateDir, 'prefs.json');
+const PREFS = { promptSuggestions: true };
+try {
+  const p = JSON.parse(fs.readFileSync(PREFS_FILE, 'utf8'));
+  if (p && typeof p.promptSuggestions === 'boolean') PREFS.promptSuggestions = p.promptSuggestions;
+} catch { /* no file yet: defaults */ }
+
+function setPrefs(b) {
+  if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'body must be an object');
+  if (b.promptSuggestions == null) throw new HttpError(400, 'nothing to change');
+  if (typeof b.promptSuggestions !== 'boolean') throw new HttpError(400, 'promptSuggestions must be true or false');
+  const old = PREFS.promptSuggestions;
+  PREFS.promptSuggestions = b.promptSuggestions;
+  try {
+    const tmp = PREFS_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(PREFS), { mode: 0o600 });
+    fs.renameSync(tmp, PREFS_FILE);
+  } catch (e) {
+    PREFS.promptSuggestions = old;
+    throw new HttpError(500, 'could not save prefs.json: ' + e.message);
+  }
+  for (const s of sessions.values()) {
+    s.applySuggestionPause();
+    // Other phones/browsers showing a session see the change at once.
+    if (s.status !== 'exited') s.push({ kind: 'prefs', promptSuggestions: PREFS.promptSuggestions });
+  }
+  return { ...PREFS };
+}
 
 // ---------------------------------------------------------------- sessions
 
@@ -133,9 +167,16 @@ class Session {
     });
     this.proc.stdin.on('error', () => { /* process gone; exit handler reports it */ });
 
-    this.control({ subtype: 'initialize' }, (resp) => {
+    // The CLI reads this option once per process: a session started with suggestions off
+    // makes none at all (no extra model calls). Turned on later, a running session gets
+    // them from its next start (resume, restore). Checked with CLI 2.1.334, 2026-12-08.
+    this.suggestOn = PREFS.promptSuggestions;
+    this.control({ subtype: 'initialize', promptSuggestions: this.suggestOn }, (resp) => {
       if (this.status === 'exited') return;
       if (this.status === 'starting') this.status = 'idle';
+      this.initialized = true;
+      this.suggestPaused = false;
+      this.applySuggestionPause();
       saveLive();
       const r = resp.response || {};
       if (Array.isArray(r.models)) Models.saveModels(r.models);
@@ -146,6 +187,23 @@ class Session {
   }
 
   alive() { return this.status !== 'exited' && this.proc && !this.proc.stdin.destroyed; }
+
+  // Turned off while this session runs with suggestions: ask the CLI to pause them.
+  // Best effort: CLI 2.1.334 answers success but keeps making them unless a server-side
+  // flag is on, so the bridge also drops them (onLine) and the app hides them.
+  applySuggestionPause() {
+    const want = !PREFS.promptSuggestions;
+    // suggestPaused: false at start (a new CLI runs unpaused), null when unknown.
+    if (!this.suggestOn || !this.initialized || !this.alive() || this.suggestPaused === want) return;
+    this.suggestPaused = want;
+    try {
+      this.control({ subtype: 'set_prompt_suggestions_paused', paused: want }, (resp) => {
+        if (resp.subtype === 'success' || resp.error === 'session exited') return;
+        this.suggestPaused = null; // refused: the CLI's state is unknown, so the next change is sent
+        log('session', this.id, 'set_prompt_suggestions_paused failed:', resp.error);
+      });
+    } catch { this.suggestPaused = null; }
+  }
 
   // Nothing said in it yet (a new session): there is no transcript to resume.
   fresh() { return !this.resumed && this.prompts.length === 0; }
@@ -296,6 +354,12 @@ class Session {
       return;
     }
 
+    // Turned off while one was being made, or the CLI ignored the pause: not shown.
+    if (m.type === 'prompt_suggestion' && (!PREFS.promptSuggestions || typeof m.suggestion !== 'string')) {
+      this.suggestionsDropped = (this.suggestionsDropped || 0) + 1; // made while off (a session started with them off makes none: tests check 0)
+      return;
+    }
+
     if (m.type === 'system' && m.subtype === 'init') {
       this.info = { claudeSessionId: m.session_id, model: m.model, cwd: m.cwd, permissionMode: m.permissionMode, tools: m.tools };
       if (Array.isArray(m.slash_commands)) saveCommands(m.slash_commands);
@@ -387,6 +451,7 @@ class Session {
       effort: this.applied.effort || this.effort, runAs: this.runAs,
       createdAt: this.createdAt, lastActivity: this.lastActivity, lastSeq: this.seq,
       pendingPermissions: [...this.pending.values()], exitCode: this.exitCode, clients: this.clients.size,
+      suggestionsDropped: this.suggestionsDropped || 0,
     };
   }
 }
@@ -653,8 +718,10 @@ async function handle(req, res) {
       permissionMode: CONFIG.permissionMode, idleMinutes: CONFIG.idleMinutes, node: process.version,
       // choice: the phone, where a session may run as the normal user or as root.
       runAs: { choice: Boolean(CLAUDE_USER), user: CLAUDE_USER ? CLAUDE_USER.name : null, default: CLAUDE_USER ? CONFIG.runAs : (BRIDGE_IS_ROOT ? 'root' : 'user') },
+      promptSuggestions: PREFS.promptSuggestions,
     });
   }
+  if (method === 'POST' && url.pathname === '/api/prefs') return sendJson(res, 200, setPrefs(await readJson(req)));
 
   // --- update (version.json of the install repo)
   if (method === 'GET' && url.pathname === '/api/update') return sendJson(res, 200, await Update.updateCheck());

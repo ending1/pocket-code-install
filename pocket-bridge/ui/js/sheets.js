@@ -208,6 +208,21 @@ function modeSheet() {
       }
     }
   }
+  if (state.info && typeof state.info.promptSuggestions === 'boolean') {
+    const on = state.info.promptSuggestions;
+    out.push(h('div', { class: 'sheet-title' }, '다음 요청 제안', h('span', { class: 'muted' }, '화면은 바로, 사용량은 새 세션부터')));
+    for (const [val, name, desc] of [[true, '켜기', 'Claude가 답한 뒤 다음에 보낼 만한 요청을 입력창에 흐리게 보여 줍니다. ↵ 버튼(키보드는 Tab)으로 넣고, 고치거나 그대로 보냅니다. 끈 채로 시작한 대화는 세션을 닫고 이어가면 나옵니다'],
+      [false, '끄기', '제안이 화면에서 바로 사라집니다. 답변마다 제안을 만드는 짧은 요청은 새로 시작하는 세션부터 나가지 않아 사용량이 조금 줄어듭니다']]) {
+      out.push(h('button', { class: 'opt-row' + (on === val ? ' sel' : ''), onclick: async () => {
+        if (on === val) return;
+        try {
+          const r = await api('POST', '/api/prefs', { promptSuggestions: val });
+          state.info.promptSuggestions = r.promptSuggestions;
+        } catch (e) { toast('바꾸지 못했습니다: ' + e.message); return; }
+        renderSuggestion(); renderSheet();
+      } }, h('span', { class: 'check' }, on === val ? '✓' : ''), h('div', { class: 'grow' }, h('div', { class: 'main' }, name), h('div', { class: 'sub' }, desc))));
+    }
+  }
   return out;
 }
 
