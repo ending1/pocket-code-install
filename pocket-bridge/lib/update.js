@@ -24,7 +24,7 @@ const Server = require('../server');
 // and accept only single files, so it stays at the last single-file release, from which
 // a phone takes the next step through bridge.json.
 
-const UPDATE_DEFAULT_BASE = 'https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main';
+const UPDATE_DEFAULT_BASE = 'https://raw.githubusercontent.com/ending1/pocket-code-install/main';
 const TERMUX_BIN = '/data/data/com.termux/files/usr/bin'; // bound into proot at the same path
 // Allowed manifest entries, so a manifest can never name a path outside the bridge:
 // a few top-level files, and lib/ and ui/ up to three folders deep (no name starts with a dot).

@@ -1,10 +1,10 @@
 {
   "format": 2,
-  "bridge": "0.26.4",
+  "bridge": "0.26.5",
   "dir": "pocket-bridge",
-  "app": { "versionCode": 17, "versionName": "0.8.0", "file": "PocketCode.apk", "sha256": "99033cb78930ef34689155d45e78477f7bd572fa3546823f7ef1e13b47046979" },
+  "app": { "versionCode": 18, "versionName": "0.8.1", "file": "PocketCode.apk", "sha256": "e2127daf11e6954388b9bf4bd2cf907633d9e668bd8bc204cdaa5261ecf12809" },
   "files": {
-    "server.js": "d7e0816027aa6093bb4e7f4d1e3734bc7c3b0158d6e98d878dd273c3ee6fd487",
+    "server.js": "8760f7cdf7c494249e6914a9c192f8ec1eff9805823d60f8275f1ef41ac65191",
     "ctl.js": "4a113939eb7eaf2efc270a33b609335f7bf8a098e3f5d2e2fcf0d73663e5dc0d",
     "pocket-bridge.sh": "f6d742f551ded9ef58dd225f4b970b27aa1f8226a14f2a761f9b9861af93164f",
     "lib/account.js": "0bc7ecf8903b752f0dcb0d8944f384011260d333e8f9b19974d4ac7482378427",
@@ -23,7 +23,7 @@
     "lib/sql-jdbc.js": "3c9e19aa24361af99e9dc96846112afd3e528490280c7a029a7446f93bbab5cb",
     "lib/sql.js": "042484d1bafbe0aaded9d834212f2b6ca3666c2302bd3e87af61a3a10d1b14e1",
     "lib/terminals.js": "71ed8d9122f06d05f87d2fa64a5b882ceb19a2c0270b1d1b07740c9cb67629e8",
-    "lib/update.js": "5c553b8eefbd0da26b2df836879d4afed2155cf8a3093ce9a293cb10199f0117",
+    "lib/update.js": "3dff36ebe6c4179fdec1fe61ab71925e7dcfb024b2d8a275e169177b17747891",
     "ui/app.css": "71b7214639283f53a5114b407105b8dec245cfb34fb44546a2062d56c5ab64a4",
     "ui/cm.js": "e45510781f1b0a847f8dabd5a0f69c5ac9a998c37fb4c9cce7443a1791f0e3d9",
     "ui/index.html": "bf46b6f29593e6a1c3e28ee24ab0697745442dea8645e656b66903ae91c9c6a1",

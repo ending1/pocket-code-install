@@ -1,7 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
 # Pocket Code installer for Termux.
 #
-#   curl -fsSL https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/ending1/pocket-code-install/main/install.sh | bash
 #
 # Installs proot Ubuntu, Node, git, ripgrep, Claude Code, the chosen developer tools and
 # the Pocket Code bridge, then offers the app APK and the Claude login.
@@ -142,7 +142,7 @@ LSP_SETUP
 # Everything is inside main(), so a download cut short by the network runs nothing.
 main() {
 set -e
-BASE=${POCKET_BASE:-https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main}
+BASE=${POCKET_BASE:-https://raw.githubusercontent.com/ending1/pocket-code-install/main}
 CLAUDE_VERSION=${CLAUDE_VERSION:-2.1.334}
 TERMUX=/data/data/com.termux/files
 export PREFIX=${PREFIX:-$TERMUX/usr}
@@ -321,7 +321,7 @@ set -e
 mkdir -p /root/pocket-bridge/ui /root/.claude /root/pocket-inbox
 mkdir -p -m 700 /root/.pocket-bridge
 # The update menu downloads from the same place this install came from.
-if [ "$PB_BASE" = "https://raw.githubusercontent.com/jeyunoh/pocket-code-install/main" ]; then rm -f /root/.pocket-bridge/update-base
+if [ "$PB_BASE" = "https://raw.githubusercontent.com/ending1/pocket-code-install/main" ]; then rm -f /root/.pocket-bridge/update-base
 else echo "$PB_BASE" > /root/.pocket-bridge/update-base; fi
 cp /mnt/pb/server.js /mnt/pb/ctl.js /root/pocket-bridge/
 cp -r /mnt/pb/ui /root/pocket-bridge/
