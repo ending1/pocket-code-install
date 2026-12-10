@@ -1197,7 +1197,7 @@ async function javaConfig(b, program) {
     out.attach = { host: host.replace(/^\[|\]$/g, ''), port };
     return out;
   }
-  if (!st.jdks.length) throw new HttpError(409, 'JDK가 없습니다. 개발 도구 관리에서 JDK 8이나 21을 추가하세요.');
+  if (!st.jdks.length) throw new HttpError(409, 'JDK가 없습니다. 개발 도구 관리에서 JDK 21이나 25를 추가하세요.');
   const jdk = b.jdk ? st.jdks.find((j) => j.java === b.jdk) : st.jdks.find((j) => j.java === st.default) || st.jdks[0];
   if (!jdk) throw new HttpError(400, '그 JDK가 없습니다');
   out.jdk = jdk.java; out.jdkVersion = jdk.version;

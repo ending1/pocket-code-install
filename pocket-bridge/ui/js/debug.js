@@ -210,7 +210,7 @@ function dbgJavaStartSheet(p) {
     out.push(h('div', { class: 'sheet-note' }, 'Java 디버거는 Java 코드 도우미(언어 서버) 안에서 돕니다. 왼쪽 메뉴 > 개발 도구 관리에서 "Java 코드 도우미"를 먼저 추가하세요.'));
     return out;
   }
-  if (!ls.jdks || !ls.jdks.length) { out.push(h('div', { class: 'sheet-note' }, 'JDK가 없습니다. 개발 도구 관리에서 JDK 8이나 21을 추가하세요.')); return out; }
+  if (!ls.jdks || !ls.jdks.length) { out.push(h('div', { class: 'sheet-note' }, 'JDK가 없습니다. 개발 도구 관리에서 JDK 21이나 25를 추가하세요.')); return out; }
   if (!ls.installed && !ls.plugin) {
     out.push(h('div', { class: 'sheet-note' }, `Java 디버거(Microsoft java-debug ${st.javaDebug})가 아직 없습니다. 한 번만 받으면 됩니다 (약 3.5MB).`));
     out.push(h('div', { class: 'dbg-actions' }, h('button', {

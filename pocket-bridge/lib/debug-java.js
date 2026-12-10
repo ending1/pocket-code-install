@@ -199,7 +199,7 @@ function listJdks(extraJava) {
   return out.sort((a, b) => b.version - a.version);
 }
 
-// The JDK `java` on PATH belongs to (what `jdk 8|21` and mvn use), from a list.
+// The JDK `java` on PATH belongs to (what `jdk <version>` and mvn use), from a list.
 function defaultJdk(jdks) {
   for (const dir of (process.env.PATH || '').split(':')) {
     if (!dir) continue;

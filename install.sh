@@ -8,9 +8,13 @@
 # Safe to run again: finished steps are skipped or redone harmlessly.
 #
 # Settings (environment variables, all optional):
-#   POCKET_TOOLS    tools to add without asking, comma list: java8,java6,java21,python,javals
-#                   ("none" for none; java6 = JDK 8 compiling for Java 6, see java_setup;
-#                   javals = Java code completion in the editor, needs and adds java21)
+#   POCKET_TOOLS    tools to add without asking, comma list: java21,java25,python,javals
+#                   ("none" for none; javals = Java code completion in the editor, needs
+#                   Java 21 or newer and adds java21 when no such JDK is chosen).
+#                   Also accepted, for older apps and legacy projects (not in the menu):
+#                   java8, and java6 = JDK 8 compiling for Java 6 (see java_setup).
+#   POCKET_JDK_DEFAULT  JDK to make the default, e.g. 21. Without it a rerun keeps the
+#                   current default, and a first install takes the newest JDK chosen.
 #   POCKET_LSP=0    skip the Python/JavaScript language servers (editor code completion)
 #   POCKET_YES=1    take the default answer for every question (no prompts)
 #   POCKET_BASE     where the bridge files and APK are downloaded from
@@ -28,7 +32,7 @@ arch=$(dpkg --print-architecture)
 cat >/usr/local/bin/jdk <<'EOF'
 #!/bin/sh
 # jdk           list the installed JDKs
-# jdk 8|21      make that JDK the default java/javac (mvn and ant use it too)
+# jdk 21|25     make that JDK the default java/javac (mvn and ant use it too)
 arch=$(dpkg --print-architecture)
 if [ -z "$1" ]; then
   for d in /usr/lib/jvm/java-*-openjdk-$arch; do  # skip Ubuntu's java-1.8.0-... aliases
@@ -69,7 +73,9 @@ exec "$j8/bin/javac" -source 1.6 -target 1.6 -bootclasspath "$(cat /opt/jdk6-api
 EOF
   chmod 755 /usr/local/bin/javac6
 fi
-[ -n "$JDK_DEFAULT" ] && /usr/local/bin/jdk "$JDK_DEFAULT"
+if [ -n "$JDK_DEFAULT" ]; then
+  /usr/local/bin/jdk "$JDK_DEFAULT" || { [ -n "$JDK_FALLBACK" ] && /usr/local/bin/jdk "$JDK_FALLBACK"; } || echo "warning: default JDK left as it is"
+fi
 
 jdks=$(for d in /usr/lib/jvm/java-*-openjdk-$arch; do [ -L "$d" ] || [ ! -x "$d/bin/javac" ] || basename "$d" | cut -d- -f2; done | sort -n | paste -sd, -)
 cur=$(readlink -f "$(command -v javac)" 2>/dev/null | sed -n 's|.*/java-\([0-9]*\)-openjdk.*|\1|p')
@@ -77,7 +83,7 @@ mkdir -p /root/.claude
 {
   echo '<!-- pocket-tools:begin -->'
   echo '## Java on this phone (written by the installer)'
-  echo "- Installed JDKs: ${jdks:-none}; default now: ${cur:-none}. \`jdk\` lists them, \`jdk 8\` or \`jdk 21\` switches java/javac, which mvn and ant follow."
+  echo "- Installed JDKs: ${jdks:-none}; default now: ${cur:-none}. \`jdk\` lists them, \`jdk <version>\` (e.g. \`jdk 21\`) switches java/javac, which mvn and ant follow."
   command -v mvn >/dev/null && echo '- Maven is installed (`mvn`).'
   command -v ant >/dev/null && echo '- Ant is installed (`ant`).'
   if [ -f /opt/jdk6-api/bootclasspath ]; then
@@ -224,31 +230,35 @@ if [ -z "$TOOLS" ] && have_tty && [ "${POCKET_YES:-}" != 1 ]; then
 
 기본으로 Node.js, git, ripgrep, Claude Code 가 설치됩니다.
 추가로 설치할 개발 도구를 고르세요 (여러 개는 쉼표로, 예: 1,3)
-  1) Java 8 (JDK) + Maven + Ant
-  2) Java 6 빌드 지원 (Java 8로 Java 6용 컴파일, 1번 포함)
-  3) Java 21 (JDK) + Maven
-  4) Python 3 (pip, venv)
-  5) Java 코드 자동완성 (편집기용 언어 서버 약 50MB, 3번 포함)
+  1) Java 21 (JDK, LTS) + Maven
+  2) Java 25 (JDK, LTS) + Maven
+  3) Python 3 (pip, venv)
+  4) Java 코드 자동완성 (편집기용 언어 서버 약 50MB, Java가 없으면 1번 포함)
   0) 추가 없음
-(Python·JavaScript 코드 자동완성은 기본으로 들어갑니다)
+(JavaScript·TypeScript는 Node.js로 기본 설치되고, Python·JS·TS 코드 자동완성도 기본으로 들어갑니다)
 EOF
   printf '번호 [0]: ' >/dev/tty
   read -r pick </dev/tty || pick=
   TOOLS=
   for n in $(echo "${pick:-0}" | tr ', ' '  '); do
-    case "$n" in 1) TOOLS="$TOOLS,java8" ;; 2) TOOLS="$TOOLS,java6" ;; 3) TOOLS="$TOOLS,java21" ;;
-      4) TOOLS="$TOOLS,python" ;; 5) TOOLS="$TOOLS,javals" ;; esac
+    case "$n" in 1) TOOLS="$TOOLS,java21" ;; 2) TOOLS="$TOOLS,java25" ;;
+      3) TOOLS="$TOOLS,python" ;; 4) TOOLS="$TOOLS,javals" ;; esac
   done
 fi
 case ",$TOOLS," in *,java6,*) TOOLS="$TOOLS,java8" ;; esac
-case ",$TOOLS," in *,javals,*) case ",$TOOLS," in *,java21,*) ;; *) TOOLS="$TOOLS,java21" ;; esac ;; esac
+# The Java language server runs on Java 21 or newer: add 21 unless one is chosen or installed.
+# (A full JDK, not the Java 21 JRE that maven pulls in: the debugger needs javac.)
+has_new_jdk() { ub sh -c 'for d in /usr/lib/jvm/java-*-openjdk-*; do v=${d#/usr/lib/jvm/java-}; v=${v%%-*}; [ -x "$d/bin/javac" ] && [ "$v" -ge 21 ] 2>/dev/null && exit 0; done; exit 1' >/dev/null 2>&1; }
+case ",$TOOLS," in *,javals,*) case ",$TOOLS," in *,java21,*|*,java25,*) ;; *) has_new_jdk || TOOLS="$TOOLS,java21" ;; esac ;; esac
 PKGS="nodejs npm git ripgrep curl ca-certificates"
 case ",$TOOLS," in *,java8,*) PKGS="$PKGS openjdk-8-jdk-headless maven ant" ;; esac
 case ",$TOOLS," in *,java21,*) PKGS="$PKGS openjdk-21-jdk-headless maven" ;; esac
+case ",$TOOLS," in *,java25,*) PKGS="$PKGS openjdk-25-jdk-headless maven" ;; esac
 case ",$TOOLS," in *,python,*) PKGS="$PKGS python3 python3-pip python3-venv" ;; esac
-# Default JDK after this run: the oldest one chosen (old products build with it).
-JDK_DEFAULT=
-for v in 21 8; do case ",$TOOLS," in *,java$v,*) JDK_DEFAULT=$v ;; esac; done
+# Newest JDK chosen in this run; the default is settled after Ubuntu is there (step 3).
+NEW_JDK=
+for v in 8 21 25; do case ",$TOOLS," in *,java$v,*) NEW_JDK=$v ;; esac; done
+case "${POCKET_JDK_DEFAULT:-}" in ''|*[!0-9]*) POCKET_JDK_DEFAULT= ;; esac
 echo "  추가 도구: ${TOOLS#,}" | sed 's/: $/: 없음/'
 
 # ---- 2. Termux
@@ -280,6 +290,11 @@ ub sh -c '[ -f /etc/resolv.conf ] && [ ! -L /etc/resolv.conf ] && ! grep -q sing
 # ---- 4. tools inside Ubuntu
 step 3/6 "개발 도구 설치 (Ubuntu 안)"
 run "apt 목록 갱신" ub env DEBIAN_FRONTEND=noninteractive apt-get update -q
+# Default JDK after this run: the one asked for, else the current default (a rerun, or the
+# app adding a tool, must not switch it; installing a JDK can move java/javac in auto mode),
+# else the newest JDK chosen now.
+PREV_JDK=$(ub sh -c 'readlink -f "$(command -v javac)"' 2>/dev/null | sed -n 's|.*/java-\([0-9]*\)-openjdk.*|\1|p')
+JDK_DEFAULT=${POCKET_JDK_DEFAULT:-${PREV_JDK:-$NEW_JDK}}
 echo "  설치 목록: $PKGS" >>"$LOG"
 run "Node, git$(case ",$TOOLS," in *java*) printf ', Java';; esac)$(case ",$TOOLS," in *python*) printf ', Python';; esac) 설치 (5~15분)" ub env DEBIAN_FRONTEND=noninteractive apt-get install -y -q $PKGS
 if [ "$(ub claude --version 2>/dev/null | cut -d' ' -f1)" = "$CLAUDE_VERSION" ]; then ok "Claude Code $CLAUDE_VERSION 이미 설치됨"
@@ -291,7 +306,7 @@ fi
 if [ -n "$JDK_DEFAULT" ] || ub test -d /usr/lib/jvm; then
   java_setup >"$WORK/java-setup.sh"
   run "Java 설정 (jdk 전환 명령$(case ",$TOOLS," in *,java6,*) printf ', Java 6 API 약 65MB';; esac))" \
-    proot-distro login ubuntu --bind "$WORK:/mnt/pw" -- env JDK_DEFAULT="$JDK_DEFAULT" \
+    proot-distro login ubuntu --bind "$WORK:/mnt/pw" -- env JDK_DEFAULT="$JDK_DEFAULT" JDK_FALLBACK="${PREV_JDK:-$NEW_JDK}" \
       WANT_JDK6="$(case ",$TOOLS," in *,java6,*) echo 1;; esac)" bash /mnt/pw/java-setup.sh
 fi
 

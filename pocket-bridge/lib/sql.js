@@ -754,7 +754,7 @@ function buildHelper() {
   helperBuild = (async () => {
     const jdks = listJdks(require('./lsp').findJava21());
     const jdk = jdks.find((j) => fs.existsSync(path.join(path.dirname(j.java), 'javac')));
-    if (!jdk) throw new HttpError(409, 'JDBC 도우미를 만들 javac가 없습니다. 개발 도구 관리에서 JDK 8이나 21을 추가하세요.');
+    if (!jdk) throw new HttpError(409, 'JDBC 도우미를 만들 javac가 없습니다. 개발 도구 관리에서 JDK 21이나 25를 추가하세요.');
     const javac = path.join(path.dirname(jdk.java), 'javac');
     const work = `${HELPER_DIR}.build-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
     try {
