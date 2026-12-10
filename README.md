@@ -4,6 +4,11 @@
 (Termux 안의 Ubuntu에서 Claude Code가 돌고, Pocket Code 앱이 화면을 보여 줍니다.)
 Anthropic과 관계없는 비공식 개인 프로젝트입니다.
 
+## 소개 영상
+
+- [고객사 장애, 노트북 없이 휴대폰으로 원인 찾기](https://www.youtube.com/shorts/qmznwC3Rwlg) (세로, 1분 30초): 받은 로그와 소스를 읽어 원인을 찾고, 승인한 다음에 고치고, Maven 빌드·테스트까지
+- [노트북 없이 휴대폰 하나로 조별과제 점검하기](https://www.youtube.com/watch?v=LHTUYQlf790) (가로, 1분 39초): 삼성 DeX로 모니터에 연결해 과제 안내와 보고서를 비교하고, 팀원 코드의 오류를 고치고, 보고서를 보완
+
 ## 문서 (PDF)
 
 - [Pocket Code 소개: 구성, 차별점, 활용 사례](docs/PocketCode-intro.pdf) (12쪽): 휴대폰 안에서 어떻게 돌아가는지, 공식 Claude 앱과 다른 점, 실제 업무에서 쓰는 예, 휴대폰 성능으로 개발이 되는 이유
