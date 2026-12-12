@@ -112,35 +112,4 @@ function fmtAgo(ms) {
 }
 const baseName = (p) => (p || '').replace(/\/+$/, '').split('/').pop() || p;
 
-// Very small markdown: fenced code, inline code, bold, headings. Everything is escaped
-// because nodes are built with textContent.
-const SQL_LANGS = /^(sql|plsql|pgsql|postgres|postgresql|mysql|mariadb|oracle|sqlite|tibero)$/;
-function renderMarkdown(text) {
-  const frag = document.createDocumentFragment();
-  const parts = text.split(/```/);
-  parts.forEach((part, i) => {
-    if (i % 2 === 1) {
-      const nl = part.indexOf('\n');
-      const code = (nl >= 0 ? part.slice(nl + 1) : part).replace(/\n$/, '');
-      const lang = nl >= 0 ? part.slice(0, nl).trim().toLowerCase() : '';
-      const pre = h('pre', null, h('code', null, code));
-      // SQL from Claude goes to the query editor, never straight to the database.
-      if (SQL_LANGS.test(lang) && code.trim() && typeof sqlFromChat === 'function') {
-        frag.append(h('div', { class: 'code-wrap' }, pre, h('div', { class: 'code-acts' }, h('button', { class: 'btn small', onclick: () => sqlFromChat(code) }, '쿼리 편집기로'))));
-      } else frag.append(pre);
-      return;
-    }
-    for (const para of part.split(/\n{2,}/)) {
-      if (!para.trim()) continue;
-      const p = h('p');
-      const lines = para.replace(/^\n+|\n+$/g, '');
-      lines.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).forEach((tok) => {
-        if (/^`[^`]+`$/.test(tok)) p.append(h('code', null, tok.slice(1, -1)));
-        else if (/^\*\*[^*]+\*\*$/.test(tok)) p.append(h('b', null, tok.slice(2, -2)));
-        else p.append(tok.replace(/^#{1,6} /gm, ''));
-      });
-      frag.append(p);
-    }
-  });
-  return frag;
-}
+// renderMarkdown() is in markdown.js.

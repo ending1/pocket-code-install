@@ -99,7 +99,26 @@ body.drawer-open #drawer { transform: none; }
 .msg { word-break: break-word; }
 .msg.user { align-self: flex-end; max-width: 86%; background: var(--user); padding: 9px 13px; border-radius: 18px 18px 4px 18px; white-space: pre-wrap; }
 .msg.assistant { align-self: stretch; padding: 0 2px; }
-.msg.assistant p { margin: 0 0 8px; white-space: pre-wrap; } .msg.assistant p:last-child { margin: 0; }
+.msg.assistant p { margin: 0 0 8px; } .msg.assistant p:last-child { margin: 0; }
+.msg.assistant > :last-child { margin-bottom: 0; }
+.md-h { font-weight: 700; margin: 12px 0 6px; line-height: 1.35; } .md-h:first-child { margin-top: 0; }
+.md-h1 { font-size: 1.3em; } .md-h2 { font-size: 1.18em; } .md-h3 { font-size: 1.06em; } .md-h4, .md-h5, .md-h6 { font-size: 1em; color: var(--muted); }
+.md-hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+.md-quote { margin: 6px 0 8px; padding: 2px 0 2px 12px; border-left: 3px solid var(--line); color: var(--muted); }
+.md-list { margin: 0 0 8px; padding-left: 22px; } .md-list .md-list { margin: 2px 0 0; }
+.md-list li { margin: 2px 0; } .md-list li > p { margin: 0 0 4px; }
+.md-task { list-style: none; margin-left: -20px; }
+.md-box { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; margin-right: 6px; vertical-align: -2px;
+  border: 1.5px solid var(--muted); border-radius: 4px; font-size: 11px; line-height: 1; }
+.md-box.on { background: var(--accent); border-color: var(--accent); color: #062a1c; }
+.md-table-wrap { overflow-x: auto; margin: 6px 0 10px; border: 1px solid var(--line); border-radius: 10px; }
+.md-table { border-collapse: collapse; font-size: 13.5px; min-width: 100%; }
+.md-table th, .md-table td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; word-break: keep-all; overflow-wrap: normal; }
+.md-table th + th, .md-table td + td { border-left: 1px solid var(--line); }
+.md-table th { background: var(--panel); font-weight: 600; white-space: nowrap; }
+.md-table tr:last-child td { border-bottom: 0; }
+.md-table .md-center { text-align: center; } .md-table .md-right { text-align: right; }
+.msg a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; word-break: break-all; }
 .msg pre { background: var(--code); padding: 10px; border-radius: 10px; overflow-x: auto; margin: 6px 0; white-space: pre; border: 1px solid var(--line); }
 .msg :not(pre) > code { background: var(--code); padding: 1px 5px; border-radius: 5px; }
 .divider { align-self: stretch; display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--accent); margin: 6px 0; }
